@@ -1192,6 +1192,77 @@ fn visual_thread_classifier_only_parks_compositor_and_media_threads() {
 }
 
 #[test]
+fn spotify_playing_music_trims_main_and_slims_ui_renderer_and_caps_gpu_without_throttling_audio() {
+    let cfg = PolicyConfig::default();
+    let mut engine = ContainmentEngine::new(cfg, EnforceMode::Full, HashSet::new());
+    let mut act = RecordingActuator::default();
+
+    let mut procs = ProcessSnapshot::default();
+    // Spotify BrowserMain (4700) owns the native WASAPI audio engine directly!
+    procs.by_pid.insert(
+        4700,
+        make_proc(4700, 4700, "Spotify.exe", ProcessRole::BrowserMain, 450, NORMAL_PRIORITY_CLASS),
+    );
+    // Spotify UI renderer (19252) only draws the hidden React interface (no audio session).
+    procs.by_pid.insert(
+        19252,
+        make_proc(19252, 4700, "Spotify.exe", ProcessRole::RendererActive, 620, NORMAL_PRIORITY_CLASS),
+    );
+    procs.by_pid.insert(
+        25188,
+        make_proc(25188, 4700, "Spotify.exe", ProcessRole::GpuProcess, 230, NORMAL_PRIORITY_CLASS),
+    );
+    procs.by_pid.insert(
+        924,
+        make_proc(924, 4700, "Spotify.exe", ProcessRole::NetworkService, 40, NORMAL_PRIORITY_CLASS),
+    );
+    procs.by_pid.insert(
+        9999,
+        make_proc(9999, 9999, "focused.exe", ProcessRole::NativeApp, 50, NORMAL_PRIORITY_CLASS),
+    );
+
+    let mut win = WindowSnapshot::default();
+    win.foreground_pid = Some(9999);
+    win.windowed_pids.insert(4700);
+    win.windowed_pids.insert(9999);
+
+    let mut audio = AudioSnapshot::default();
+    audio.by_pid.insert(
+        4700,
+        AudioActivity {
+            render_peak: 0.35,
+            has_active_unmuted_stream: true,
+            ..Default::default()
+        },
+    );
+
+    // Step past trim_delay_ms (8s) across a couple ticks so trim_budget (2/tick) trims all 4 procs.
+    engine.step(1_000, &win, &procs, &audio, &mut act);
+    engine.step(12_000, &win, &procs, &audio, &mut act);
+    engine.step(12_500, &win, &procs, &audio, &mut act);
+    let s = engine.step(13_000, &win, &procs, &audio, &mut act);
+
+    // BrowserMain (music engine) stays AudioOnly: unthrottled, uncapped, unsuspended — AND cold UI pages trimmed!
+    let main = s.processes.iter().find(|p| p.pid == 4700).unwrap();
+    assert_eq!(main.state, ContainmentState::AudioOnly);
+    assert_eq!(act.throttled.get(&4700).copied().unwrap_or(false), false);
+    assert_eq!(act.cpu_capped.get(&4700).copied().unwrap_or(false), false);
+    assert_eq!(act.suspended.get(&4700).copied().unwrap_or(false), false);
+    assert!(*act.trims.get(&4700).unwrap_or(&0) >= 1);
+
+    // Hidden UI renderer (19252) & GPU (25188) are trimmed + CPU-capped (never suspended!).
+    let ui_proc = s.processes.iter().find(|p| p.pid == 19252).unwrap();
+    assert_eq!(ui_proc.state, ContainmentState::Trimmed);
+    assert_eq!(act.cpu_capped.get(&19252).copied(), Some(true));
+    assert_eq!(act.suspended.get(&19252).copied().unwrap_or(false), false);
+
+    let gpu_proc = s.processes.iter().find(|p| p.pid == 25188).unwrap();
+    assert_eq!(gpu_proc.state, ContainmentState::Trimmed);
+    assert_eq!(act.cpu_capped.get(&25188).copied(), Some(true));
+    assert_eq!(act.suspended.get(&25188).copied().unwrap_or(false), false);
+}
+
+#[test]
 fn baseline_ram_is_preserved_across_refocus_thaw_all_and_mode_switches() {
     let cfg = PolicyConfig::default();
     let mut engine = ContainmentEngine::new(cfg, EnforceMode::Full, HashSet::new());

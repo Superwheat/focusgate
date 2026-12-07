@@ -208,6 +208,7 @@ impl ContainmentEngine {
                 0.0,
                 &mut trim_budget,
                 entry,
+                false,
                 actuator,
             );
             entry.unfocused_since_ms = None;
@@ -282,6 +283,7 @@ impl ContainmentEngine {
         }
 
         let mut audio_roots: HashSet<u32> = HashSet::new();
+        let mut audio_owned_by_main_roots: HashSet<u32> = HashSet::new();
         for (&apid, act) in &audio.by_pid {
             if let Some(p) = procs.by_pid.get(&apid) {
                 let is_media_app = p.role == ProcessRole::AudioService
@@ -293,6 +295,9 @@ impl ContainmentEngine {
                 };
                 if active {
                     audio_roots.insert(p.app_root_pid);
+                    if p.role == ProcessRole::BrowserMain {
+                        audio_owned_by_main_roots.insert(p.app_root_pid);
+                    }
                 }
             }
         }
@@ -373,6 +378,7 @@ impl ContainmentEngine {
                         0.0,
                         &mut zero_budget,
                         &mut tracked,
+                        false,
                         actuator,
                     );
                     if tracked.has_been_trimmed && tracked.baseline_ws_bytes > 0 {
@@ -409,6 +415,7 @@ impl ContainmentEngine {
                 pid_audio.is_active()
             };
             let root_has_audio = audio_roots.contains(&info.app_root_pid);
+            let root_audio_owned_by_main = audio_owned_by_main_roots.contains(&info.app_root_pid);
             let is_clipboard_owner = windows.clipboard_owner_pid == Some(pid);
 
             let original_prio = if info.priority_class != 0
@@ -530,6 +537,7 @@ impl ContainmentEngine {
                 root_work_active,
                 pid_audio_active,
                 root_has_audio,
+                root_audio_owned_by_main,
                 is_clipboard_owner,
                 browser_woke_renderer,
                 rule.as_ref(),
@@ -602,15 +610,23 @@ impl ContainmentEngine {
                 }
 
                 // NEVER CPU-cap ANY renderer while its browser is focused/hovered, never CPU-cap
-                // hidden tray apps (keeps global hotkeys like ShareX PrintScreen instantaneous!),
-                // never CPU-cap an app doing real background work (compiles/agents/downloads/I/O),
-                // and never CPU-cap browser GPU/Main while actively playing audio/video!
+                // hidden tray apps (keeps global hotkeys instant), never CPU-cap active jobs, and
+                // never CPU-cap audio-producing processes! During AudioOnly, we CAN safely CPU-cap
+                // hidden GpuProcess (never decodes audio) and pure-UI renderers of apps whose
+                // BrowserMain owns the native audio engine (e.g. Spotify's CEF UI).
                 let browser_active = root_focused
                     || (self.config.unfreeze_on_hover && root_hovered)
                     || root_work_active;
+                let audio_blocks_cpu_cap = root_has_audio
+                    && !(root_audio_owned_by_main
+                        && !pid_audio_active
+                        && matches!(
+                            effective_role,
+                            ProcessRole::GpuProcess | ProcessRole::RendererActive
+                        ));
                 let should_cpu_cap = !browser_active
                     && !is_tray_only
-                    && !root_has_audio
+                    && !audio_blocks_cpu_cap
                     && matches!(
                         effective_state,
                         ContainmentState::Throttled | ContainmentState::Trimmed
@@ -622,6 +638,11 @@ impl ContainmentEngine {
                             | ProcessRole::BrowserMain
                             | ProcessRole::RendererActive
                     );
+
+                let allow_audio_cold_trim = effective_role != ProcessRole::AudioService
+                    && entry
+                        .unfocused_since_ms
+                        .is_some_and(|s| now_ms.saturating_sub(s) >= self.config.trim_delay_ms);
 
                 let heartbeat_pulse_ms = rule.as_ref().and_then(|r| r.heartbeat_pulse_ms);
                 apply_state_transition(
@@ -636,6 +657,7 @@ impl ContainmentEngine {
                     cpu_ms_per_sec,
                     &mut trim_budget,
                     entry,
+                    allow_audio_cold_trim,
                     actuator,
                 );
             } else {
@@ -746,6 +768,7 @@ fn decide_process_target(
     root_work_active: bool,
     pid_audio_active: bool,
     root_has_audio: bool,
+    root_audio_owned_by_main: bool,
     is_clipboard_owner: bool,
     browser_woke_renderer: bool,
     rule: Option<&focusgate_shared::AppRule>,
@@ -800,6 +823,19 @@ fn decide_process_target(
                 return (ContainmentState::AudioOnly, GfxGateMode::Passthrough);
             }
             ProcessRole::RendererActive => {
+                // If BrowserMain directly owns the WASAPI audio session (e.g. Spotify's native
+                // C++ audio engine), this renderer is purely a hidden UI — slim & cap it while
+                // unfocused without suspending so playback controls & track changes stay seamless!
+                if root_audio_owned_by_main && !pid_audio_active {
+                    let state = if idle_ms >= config.trim_delay_ms {
+                        ContainmentState::Trimmed
+                    } else if idle_ms >= config.throttle_delay_ms {
+                        ContainmentState::Throttled
+                    } else {
+                        ContainmentState::AudioOnly
+                    };
+                    return (state, GfxGateMode::NullifyOccluded);
+                }
                 return (ContainmentState::AudioOnly, GfxGateMode::NullifyOccluded);
             }
             ProcessRole::GpuProcess => {
@@ -912,6 +948,7 @@ fn apply_state_transition<A: ProcessActuator>(
     cpu_ms_per_sec: f64,
     trim_budget: &mut usize,
     entry: &mut TrackedProcess,
+    allow_audio_cold_trim: bool,
     actuator: &mut A,
 ) {
     const RETRIM_GROWTH_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
@@ -979,10 +1016,12 @@ fn apply_state_transition<A: ProcessActuator>(
                 >= entry
                     .post_trim_ws_bytes
                     .saturating_add(RETRIM_GROWTH_THRESHOLD_BYTES);
-            if target_gfx != GfxGateMode::Passthrough
+            if (target_gfx != GfxGateMode::Passthrough || allow_audio_cold_trim)
                 && *trim_budget > 0
-                && now_ms.saturating_sub(entry.last_trim_ms) >= retrim_interval_ms
-                && (entry.last_trim_ms == 0 || (grew && cpu_ms_per_sec < RETRIM_MAX_CPU_MS_PER_SEC))
+                && (entry.last_trim_ms == 0
+                    || (now_ms.saturating_sub(entry.last_trim_ms) >= retrim_interval_ms
+                        && grew
+                        && cpu_ms_per_sec < RETRIM_MAX_CPU_MS_PER_SEC))
             {
                 if actuator.trim_working_set(pid) {
                     entry.has_been_trimmed = true;
