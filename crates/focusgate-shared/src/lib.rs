@@ -160,7 +160,7 @@ pub enum EnforceMode {
 }
 
 fn default_enforce_mode() -> EnforceMode {
-    EnforceMode::Observe
+    EnforceMode::Full
 }
 
 fn default_api_enabled() -> bool {
@@ -258,7 +258,7 @@ fn default_work_holdoff_ms() -> u64 {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
-            mode: EnforceMode::Observe,
+            mode: EnforceMode::Full,
             api_enabled: true,
             api_port: 47621,
             poll_interval_ms: 250,
@@ -272,7 +272,7 @@ impl Default for PolicyConfig {
             respect_visible_windows: false,
             unfreeze_on_hover: true,
             manage_background_browser_tabs: true,
-            enable_gfx_hook: false,
+            enable_gfx_hook: true,
             gfx_hook_allowlist_only: true,
             io_work_threshold_bytes_per_sec: default_io_work_threshold(),
             work_holdoff_ms: default_work_holdoff_ms(),

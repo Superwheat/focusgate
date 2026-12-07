@@ -36,7 +36,7 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
-            mode: EnforceMode::Observe,
+            mode: EnforceMode::Full,
             config: PolicyConfig::default(),
             summary: TickSummary::default(),
             foreground_pid: None,
@@ -181,12 +181,18 @@ fn resolve_hook_dll_path() -> Option<PathBuf> {
     }
 }
 
+const BANNER_TTL_MS: u64 = 4_000;
+
+fn set_banner(banner: &mut Option<(String, u64)>, msg: impl Into<String>) {
+    *banner = Some((msg.into(), now_unix_ms().saturating_add(BANNER_TTL_MS)));
+}
+
 fn apply_worker_command(
     cmd: WorkerCommand,
     engine: &mut ContainmentEngine,
     actuator: &mut WindowsActuator,
     config_path: &Path,
-    banner: &mut Option<String>,
+    banner: &mut Option<(String, u64)>,
 ) -> bool {
     match cmd {
         WorkerCommand::Shutdown => return true,
@@ -196,7 +202,7 @@ fn apply_worker_command(
             engine.config.mode = new_mode;
             if new_mode == EnforceMode::Observe && prev_mode != EnforceMode::Observe {
                 engine.restore_all_tracked(now_unix_ms(), actuator);
-                *banner = Some("Switched to Observe mode — all managed apps restored.".into());
+                set_banner(banner, "Switched to Monitor mode — all apps restored.");
             } else {
                 *banner = None;
             }
@@ -204,6 +210,7 @@ fn apply_worker_command(
         }
         WorkerCommand::UpdateConfig(new_cfg) => {
             let disabled_hook = engine.config.enable_gfx_hook && !new_cfg.enable_gfx_hook;
+            let enabled_hook = !engine.config.enable_gfx_hook && new_cfg.enable_gfx_hook;
             let new_mode = new_cfg.mode;
             let prev_mode = engine.mode;
             engine.config = new_cfg;
@@ -213,20 +220,22 @@ fn apply_worker_command(
             }
             if disabled_hook {
                 actuator.unload_all_gfx_hooks();
-                *banner = Some("GPU Saver turned off — all apps restored.".into());
+                set_banner(banner, "GPU Saver turned off — all apps restored.");
+            } else if enabled_hook {
+                set_banner(banner, "GPU Saver enabled.");
             }
             let _ = save_persistent_config(config_path, &engine.config);
         }
         WorkerCommand::UnloadAllHooks => {
             engine.config.enable_gfx_hook = false;
             actuator.unload_all_gfx_hooks();
-            *banner = Some("GPU Saver detached from all running apps.".into());
+            set_banner(banner, "GPU Saver detached from all running apps.");
             let _ = save_persistent_config(config_path, &engine.config);
         }
         WorkerCommand::UpsertAppRule(rule) => {
             if rule.exe == "__api_enable_gfx__" {
                 engine.config.enable_gfx_hook = true;
-                *banner = Some("GPU Saver enabled.".into());
+                set_banner(banner, "GPU Saver enabled.");
             } else if let Some(existing) = engine
                 .config
                 .app_rules
@@ -249,14 +258,14 @@ fn apply_worker_command(
         WorkerCommand::ThawAll => {
             engine.restore_all_tracked(now_unix_ms(), actuator);
             let _ = recover_from_ledger();
-            *banner = Some("All apps woken and restored to normal.".into());
+            set_banner(banner, "All apps woken and restored to normal.");
         }
         WorkerCommand::SaveConfig(path) => match save_persistent_config(&path, &engine.config) {
             Ok(_) => {
-                *banner = Some(format!("Saved configuration to {}", path.display()));
+                set_banner(banner, "Settings saved.");
             }
             Err(e) => {
-                *banner = Some(format!("Failed to save config: {e}"));
+                set_banner(banner, format!("Failed to save settings: {e}"));
             }
         },
     }
@@ -272,12 +281,13 @@ fn run_worker_loop(
     latest: Arc<Mutex<Arc<UiSnapshot>>>,
     api_snap_store: Arc<Mutex<Arc<ApiSnapshot>>>,
 ) {
-    let mut banner: Option<String> = None;
+    let mut banner: Option<(String, u64)> = None;
     if let Ok(recovered) = recover_from_ledger() {
         if recovered > 0 {
-            banner = Some(format!(
-                "Recovered {recovered} process(es) from a previous interrupted session."
-            ));
+            set_banner(
+                &mut banner,
+                format!("Recovered {recovered} app(s) from a previous interrupted session."),
+            );
         }
     }
 
@@ -337,6 +347,12 @@ fn run_worker_loop(
             *g = api_snap;
         }
 
+        if let Some((_, expires_at)) = &banner {
+            if now >= *expires_at {
+                banner = None;
+            }
+        }
+
         let snap = Arc::new(UiSnapshot {
             mode: engine.mode,
             config: engine.config.clone(),
@@ -346,7 +362,7 @@ fn run_worker_loop(
             gfx_dll_available,
             history: history.iter().cloned().collect(),
             api_bound_port,
-            status_banner: banner.clone(),
+            status_banner: banner.as_ref().map(|(m, _)| m.clone()),
         });
         if let Ok(mut guard) = latest.lock() {
             *guard = snap;
