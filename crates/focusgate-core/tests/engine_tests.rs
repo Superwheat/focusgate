@@ -342,6 +342,10 @@ fn process_role_classifier_handles_chromium_electron_and_firefox() {
         ProcessRole::RendererActive
     );
     assert_eq!(
+        classify_process_role("chrome.exe", "chrome.exe --type=renderer --extension-process", NORMAL_PRIORITY_CLASS, true).0,
+        ProcessRole::Extension
+    );
+    assert_eq!(
         classify_process_role(
             "Discord.exe",
             "Discord.exe --type=utility --utility-sub-type=audio.mojom.AudioService",
@@ -414,6 +418,8 @@ fn runtime_exemption_immediately_thaws_frozen_process() {
 
     engine.step(1_000, &win, &procs, &audio, &mut act);
     engine.step(30_000, &win, &procs, &audio, &mut act);
+    engine.step(30_250, &win, &procs, &audio, &mut act);
+    engine.step(30_500, &win, &procs, &audio, &mut act);
     // BrowserMain (window frame) is CPU-capped & trimmed (NEVER suspended!), while inner renderer freezes.
     assert_eq!(act.suspended.get(&400).copied().unwrap_or(false), false);
     assert_eq!(act.cpu_capped.get(&400).copied(), Some(true));
@@ -887,6 +893,8 @@ fn chrome_youtube_unmuted_stream_with_zero_peak_stays_playing_while_silent_studi
 
     engine.step(1_000, &win, &procs, &audio, &mut act);
     engine.step(30_000, &win, &procs, &audio, &mut act);
+    engine.step(30_250, &win, &procs, &audio, &mut act);
+    engine.step(30_500, &win, &procs, &audio, &mut act);
 
     // Chrome YouTube MUST stay unfrozen & un-CPU-capped so video/audio keep playing cleanly!
     assert_eq!(act.suspended.get(&18416).copied().unwrap_or(false), false);
@@ -1242,24 +1250,118 @@ fn spotify_playing_music_trims_main_and_slims_ui_renderer_and_caps_gpu_without_t
     engine.step(12_500, &win, &procs, &audio, &mut act);
     let s = engine.step(13_000, &win, &procs, &audio, &mut act);
 
-    // BrowserMain (music engine) stays AudioOnly: unthrottled, uncapped, unsuspended — AND cold UI pages trimmed!
+    // BrowserMain (music engine) stays AudioOnly: unthrottled, uncapped, unsuspended, no hard WS cap — AND cold UI pages trimmed!
     let main = s.processes.iter().find(|p| p.pid == 4700).unwrap();
     assert_eq!(main.state, ContainmentState::AudioOnly);
     assert_eq!(act.throttled.get(&4700).copied().unwrap_or(false), false);
     assert_eq!(act.cpu_capped.get(&4700).copied().unwrap_or(false), false);
     assert_eq!(act.suspended.get(&4700).copied().unwrap_or(false), false);
-    assert!(*act.trims.get(&4700).unwrap_or(&0) >= 1);
+    assert_eq!(act.ws_cap_bytes.get(&4700).copied().flatten(), None);
+    let main_trims_1 = *act.trims.get(&4700).unwrap_or(&0);
+    assert!(main_trims_1 >= 1);
 
-    // Hidden UI renderer (19252) & GPU (25188) are trimmed + CPU-capped (never suspended!).
+    // Hidden UI renderer (19252) & GPU (25188) are trimmed + CPU-capped + 24 MB hard WS capped (never suspended!).
     let ui_proc = s.processes.iter().find(|p| p.pid == 19252).unwrap();
     assert_eq!(ui_proc.state, ContainmentState::Trimmed);
     assert_eq!(act.cpu_capped.get(&19252).copied(), Some(true));
+    assert_eq!(act.ws_cap_bytes.get(&19252).copied(), Some(Some(24 * 1024 * 1024)));
     assert_eq!(act.suspended.get(&19252).copied().unwrap_or(false), false);
 
     let gpu_proc = s.processes.iter().find(|p| p.pid == 25188).unwrap();
     assert_eq!(gpu_proc.state, ContainmentState::Trimmed);
     assert_eq!(act.cpu_capped.get(&25188).copied(), Some(true));
+    assert_eq!(act.ws_cap_bytes.get(&25188).copied(), Some(Some(24 * 1024 * 1024)));
     assert_eq!(act.suspended.get(&25188).copied().unwrap_or(false), false);
+
+    // 21s later, Spotify main grows by 30 MB -> gentle 20s AudioOnly re-trim keeps it slim (~50 MB) without stutter!
+    procs.by_pid.get_mut(&4700).unwrap().working_set_bytes = 20 * 1024 * 1024;
+    engine.step(20_000, &win, &procs, &audio, &mut act);
+    procs.by_pid.get_mut(&4700).unwrap().working_set_bytes = 55 * 1024 * 1024;
+    engine.step(34_000, &win, &procs, &audio, &mut act);
+    assert!(*act.trims.get(&4700).unwrap_or(&0) > main_trims_1);
+}
+
+#[test]
+fn focusing_empty_chrome_new_tab_keeps_background_tabs_trimmed_and_ws_capped_without_ram_spike() {
+    let cfg = PolicyConfig::default();
+    let mut engine = ContainmentEngine::new(cfg, EnforceMode::Full, HashSet::new());
+    let mut act = RecordingActuator::default();
+
+    let mut procs = ProcessSnapshot::default();
+    procs.by_pid.insert(
+        13928,
+        make_proc(13928, 13928, "chrome.exe", ProcessRole::BrowserMain, 250, NORMAL_PRIORITY_CLASS),
+    );
+    // Active empty New Tab (NORMAL priority)
+    procs.by_pid.insert(
+        1001,
+        make_proc(1001, 13928, "chrome.exe", ProcessRole::RendererActive, 40, NORMAL_PRIORITY_CLASS),
+    );
+    // Two heavy hidden background tabs (IDLE priority, 600 MB each)
+    procs.by_pid.insert(
+        1002,
+        make_proc(1002, 13928, "chrome.exe", ProcessRole::RendererBackground, 600, IDLE_PRIORITY_CLASS),
+    );
+    procs.by_pid.insert(
+        1003,
+        make_proc(1003, 13928, "chrome.exe", ProcessRole::RendererBackground, 600, IDLE_PRIORITY_CLASS),
+    );
+    // Bloated Chrome extension (420 MB, NORMAL priority, idle CPU)
+    procs.by_pid.insert(
+        1004,
+        make_proc(1004, 13928, "chrome.exe", ProcessRole::Extension, 420, NORMAL_PRIORITY_CLASS),
+    );
+    procs.by_pid.insert(
+        9999,
+        make_proc(9999, 9999, "other.exe", ProcessRole::NativeApp, 50, NORMAL_PRIORITY_CLASS),
+    );
+
+    let mut win = WindowSnapshot::default();
+    win.foreground_pid = Some(9999);
+    win.windowed_pids.insert(13928);
+    win.windowed_pids.insert(9999);
+    let audio = AudioSnapshot::default();
+
+    // Chrome is unfocused -> all tabs trim & freeze down to ~0 MB.
+    engine.step(1_000, &win, &procs, &audio, &mut act);
+    engine.step(20_000, &win, &procs, &audio, &mut act);
+    assert_eq!(act.suspended.get(&1002).copied(), Some(true));
+    assert_eq!(act.suspended.get(&1003).copied(), Some(true));
+
+    // User clicks Chrome (on the empty New Tab 1001). Chrome keeps 1002 & 1003 at IDLE_PRIORITY_CLASS!
+    win.foreground_pid = Some(13928);
+    let s = engine.step(20_500, &win, &procs, &audio, &mut act);
+
+    // Empty New Tab (1001) wakes immediately with NO WS cap.
+    assert_eq!(s.processes.iter().find(|p| p.pid == 1001).unwrap().state, ContainmentState::Active);
+    assert_eq!(act.ws_cap_bytes.get(&1001).copied().flatten(), None);
+
+    // Background tabs (1002 & 1003) and idle extension (1004) un-suspend (zero Page Unresponsive!)
+    // AND stay Trimmed + 24 MB WS capped!
+    for bg_pid in [1002u32, 1003u32, 1004u32] {
+        assert_eq!(act.suspended.get(&bg_pid).copied(), Some(false));
+        assert_eq!(
+            s.processes.iter().find(|p| p.pid == bg_pid).unwrap().state,
+            ContainmentState::Trimmed
+        );
+        assert_eq!(
+            act.ws_cap_bytes.get(&bg_pid).copied(),
+            Some(Some(24 * 1024 * 1024))
+        );
+    }
+
+    // User clicks background tab 1002 -> Chrome promotes it to NORMAL_PRIORITY_CLASS -> instant wake & WS cap cleared!
+    let t2 = procs.by_pid.get_mut(&1002).unwrap();
+    t2.priority_class = NORMAL_PRIORITY_CLASS;
+    t2.role = ProcessRole::RendererActive;
+    let s2 = engine.step(21_000, &win, &procs, &audio, &mut act);
+    assert_eq!(s2.processes.iter().find(|p| p.pid == 1002).unwrap().state, ContainmentState::Active);
+    assert_eq!(act.ws_cap_bytes.get(&1002).copied().flatten(), None);
+    // Tab 1003 is STILL hidden -> stays Trimmed + 24 MB WS capped!
+    assert_eq!(
+        act.ws_cap_bytes.get(&1003).copied(),
+        Some(Some(24 * 1024 * 1024))
+    );
 }
 
 #[test]

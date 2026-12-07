@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod theme;
+mod widgets;
 mod worker;
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
-    Sense, Shape, Stroke, Vec2,
+    self, Color32, CornerRadius, Frame, Margin, Mesh, Painter, PopupCloseBehavior, Pos2, Rect,
+    RichText, Sense, Shape, Stroke, Ui, Vec2,
 };
 use focusgate_core::control::recover_from_ledger;
 use focusgate_core::{
@@ -18,9 +19,28 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 use theme::*;
+use widgets::*;
 use worker::{
     group_processes_by_app, AppGroupView, GovernorHandle, HistoryPoint, UiSnapshot, WorkerCommand,
 };
+
+/// Below this content width the four hero cards fold into a 2×2 grid.
+const HERO_FOUR_COLUMN_MIN_W: f32 = 1160.0;
+const HERO_CARD_MIN_H: f32 = 100.0;
+/// Below this content width the General/Timings settings cards stack.
+const SETTINGS_TWO_COLUMN_MIN_W: f32 = 780.0;
+const BRAND_MARK: f32 = 28.0;
+const BRAND_GAP: f32 = 8.0;
+const STATUS_DOT_W: f32 = 11.0;
+const WAKE_GAP: f32 = 4.0;
+const SEARCH_W: f32 = 220.0;
+const RULE_INPUT_W: f32 = 160.0;
+const APP_ROW_H: f32 = 26.0;
+const RAM_BAR_W: f32 = 110.0;
+const VU_W: f32 = 34.0;
+/// Room reserved for a slider's value box ("120.0 s").
+const SLIDER_VALUE_W: f32 = 64.0;
+const MODES: [EnforceMode; 3] = [EnforceMode::Observe, EnforceMode::Throttle, EnforceMode::Full];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageTab {
@@ -34,6 +54,7 @@ enum AppFilter {
     Contained,
     Audio,
     MultiProc,
+    Ignored,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +62,57 @@ enum AppSort {
     Memory,
     Saved,
     Name,
+}
+
+impl AppSort {
+    fn label(self) -> &'static str {
+        match self {
+            AppSort::Memory => "Sort: Memory",
+            AppSort::Saved => "Sort: RAM Freed",
+            AppSort::Name => "Sort: Name",
+        }
+    }
+}
+
+/// One item in an app card's status row.
+enum Badge {
+    Pill {
+        text: String,
+        fg: Color32,
+        bg: Color32,
+        tip: Option<&'static str>,
+    },
+    AudioLevel(f32),
+}
+
+impl Badge {
+    fn pill(text: impl Into<String>, fg: Color32, bg: Color32) -> Self {
+        Badge::Pill {
+            text: text.into(),
+            fg,
+            bg,
+            tip: None,
+        }
+    }
+
+    fn width(&self, ui: &Ui) -> f32 {
+        match self {
+            Badge::Pill { text, .. } => pill_width(ui, text),
+            Badge::AudioLevel(_) => VU_W,
+        }
+    }
+
+    fn show(&self, ui: &mut Ui) {
+        match self {
+            Badge::Pill { text, fg, bg, tip } => {
+                let resp = pill(ui, text, *fg, *bg);
+                if let Some(tip) = tip {
+                    resp.on_hover_text(*tip);
+                }
+            }
+            Badge::AudioLevel(peak) => draw_audio_vu_bar(ui, *peak),
+        }
+    }
 }
 
 struct FocusGateApp {
@@ -85,540 +157,256 @@ impl FocusGateApp {
             .send(WorkerCommand::UpdateConfig(self.draft_config.clone()));
     }
 
+    fn open_tab(&mut self, tab: PageTab, snap: &UiSnapshot) {
+        self.active_tab = tab;
+        if tab == PageTab::Settings {
+            self.draft_config = snap.config.clone();
+            self.start_with_windows = is_start_with_windows_enabled();
+        }
+    }
+
     fn render_header(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
-        let attached_hooks: usize = snap
-            .summary
-            .processes
-            .iter()
-            .filter(|p| p.hook.is_some_and(|h| h.attached))
-            .count();
+        let attached_hooks = attached_hook_count(snap);
+        let (status_col, status_txt) = match snap.mode {
+            EnforceMode::Observe => (ACCENT_CYAN, "MONITORING"),
+            EnforceMode::Throttle => (ACCENT_AMBER, "LIGHT SAVER"),
+            EnforceMode::Full => (ACCENT_EMERALD, "FULL SAVER"),
+        };
+
+        let gfx_on = snap.config.enable_gfx_hook;
+        let gfx_label = if gfx_on {
+            if snap.gfx_dll_available {
+                if attached_hooks > 0 {
+                    format!("GPU Saver: {attached_hooks} active")
+                } else {
+                    "GPU Saver: ON".into()
+                }
+            } else {
+                "GPU Saver: Missing DLL".into()
+            }
+        } else {
+            "GPU Saver: OFF".into()
+        };
+        let gfx_tone = if gfx_on && snap.gfx_dll_available {
+            Tone::accent(ACCENT_VIOLET, ACCENT_VIOLET_BG)
+        } else if gfx_on {
+            Tone::accent(ACCENT_AMBER, ACCENT_AMBER_BG)
+        } else {
+            Tone {
+                fg: TEXT_SECONDARY,
+                fill: BG_SURFACE_ELEVATED,
+                stroke: BORDER_SUBTLE,
+            }
+        };
+
+        let segments = [
+            Segment {
+                label: "Monitor",
+                fg: ACCENT_CYAN,
+                bg: ACCENT_CYAN_BG,
+                tip: "Watch RAM and app usage without touching anything",
+            },
+            Segment {
+                label: "Light",
+                fg: ACCENT_AMBER,
+                bg: ACCENT_AMBER_BG,
+                tip: "Slow down background apps and free RAM without pausing them",
+            },
+            Segment {
+                label: "Full",
+                fg: ACCENT_EMERALD,
+                bg: ACCENT_EMERALD_BG,
+                tip: "Free RAM, limit background CPU/GPU, and pause idle tabs & apps while keeping audio and downloads running",
+            },
+        ];
+        let selected_mode = MODES.iter().position(|m| *m == snap.mode).unwrap_or(0);
 
         egui::TopBottomPanel::top("header")
             .frame(
                 Frame::new()
                     .fill(BG_SURFACE)
-                    .inner_margin(Margin::symmetric(14, 9))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                    .inner_margin(Margin::symmetric(16, 10)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let h = HEADER_CTRL_H;
+                let mut left = vec![
+                    brand_width(ui, status_txt) + BRAND_GAP,
+                    segmented_width(ui, &segments, h),
+                    button_width(ui, &gfx_label, regular(FS_BODY), h),
+                ];
+                if attached_hooks > 0 {
+                    left.push(button_width(ui, "Reset GPU", regular(FS_BODY), h));
+                }
+                let right = [
+                    button_width(ui, "Apps", regular(FS_BODY), h),
+                    button_width(ui, "Settings", regular(FS_BODY), h),
+                    button_width(ui, "Wake All", regular(FS_BODY), h) + WAKE_GAP,
+                ];
+                let left_w = row_width(ui, &left);
+                let right_w = row_width(ui, &right);
 
-                    // Brand mark + compact status.
-                    draw_brand_mark(ui, 24.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new("FocusGate")
-                                .size(15.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        let (dot_col, status_txt) = match snap.mode {
-                            EnforceMode::Observe => (ACCENT_CYAN, "MONITORING"),
-                            EnforceMode::Throttle => (ACCENT_AMBER, "LIGHT SAVER"),
-                            EnforceMode::Full => (ACCENT_EMERALD, "FULL SAVER"),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 2.8, dot_col);
-                            ui.label(RichText::new(status_txt).size(9.5).color(TEXT_MUTED));
-                        });
-                    });
+                split_row(
+                    ui,
+                    self,
+                    HEADER_ROW_H,
+                    left_w,
+                    right_w,
+                    |ui, app| {
+                        brand(ui, status_col, status_txt);
+                        ui.add_space(BRAND_GAP);
 
-                    ui.add_space(6.0);
-
-                    // Segmented mode selector.
-                    Frame::new()
-                        .fill(BG_INPUT)
-                        .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .inner_margin(Margin::same(2))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            let modes = [
-                                (
-                                    EnforceMode::Observe,
-                                    "Monitor",
-                                    ACCENT_CYAN,
-                                    ACCENT_CYAN_BG,
-                                    "Watch RAM and app usage without touching anything",
-                                ),
-                                (
-                                    EnforceMode::Throttle,
-                                    "Light",
-                                    ACCENT_AMBER,
-                                    ACCENT_AMBER_BG,
-                                    "Slow down background apps and free RAM without pausing them",
-                                ),
-                                (
-                                    EnforceMode::Full,
-                                    "Full",
-                                    ACCENT_EMERALD,
-                                    ACCENT_EMERALD_BG,
-                                    "Free RAM, limit background CPU/GPU, and pause idle tabs & apps while keeping audio and downloads running",
-                                ),
-                            ];
-                            for (m, label, fg, bg, tip) in modes {
-                                let selected = snap.mode == m;
-                                let btn = egui::Button::new(
-                                    RichText::new(label)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(if selected { fg } else { TEXT_SECONDARY }),
-                                )
-                                .fill(if selected { bg } else { Color32::TRANSPARENT })
-                                .stroke(if selected {
-                                    Stroke::new(1.0, fg.linear_multiply(0.55))
-                                } else {
-                                    Stroke::NONE
-                                })
-                                .corner_radius(CornerRadius::same(6));
-                                if ui.add(btn).on_hover_text(tip).clicked() && !selected {
-                                    self.governor.send(WorkerCommand::SetMode(m));
-                                }
-                            }
-                        });
-
-                    // GPU Saver toggle pill.
-                    let gfx_on = snap.config.enable_gfx_hook;
-                    let gfx_label = if gfx_on {
-                        if snap.gfx_dll_available {
-                            if attached_hooks > 0 {
-                                format!("GPU Saver: {attached_hooks} active")
-                            } else {
-                                "GPU Saver: ON".into()
-                            }
-                        } else {
-                            "GPU Saver: Missing DLL".into()
+                        if let Some(i) = segmented(ui, "mode", &segments, selected_mode, h) {
+                            app.governor.send(WorkerCommand::SetMode(MODES[i]));
                         }
-                    } else {
-                        "GPU Saver: OFF".into()
-                    };
-                    let (gfx_fg, gfx_bg) = if gfx_on && snap.gfx_dll_available {
-                        (ACCENT_VIOLET, ACCENT_VIOLET_BG)
-                    } else if gfx_on {
-                        (ACCENT_AMBER, ACCENT_AMBER_BG)
-                    } else {
-                        (TEXT_SECONDARY, BG_SURFACE_ELEVATED)
-                    };
-                    let gfx_btn =
-                        egui::Button::new(RichText::new(gfx_label).size(11.5).color(gfx_fg))
-                            .fill(gfx_bg)
-                            .stroke(Stroke::new(
-                                1.0,
-                                if gfx_on {
-                                    gfx_fg.linear_multiply(0.5)
-                                } else {
-                                    BORDER_SUBTLE
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(7));
-                    if ui
-                        .add(gfx_btn)
-                        .on_hover_text(
-                            "Pause hidden 3D/video rendering and free GPU memory for background apps. Turning this OFF immediately restores every app.",
+
+                        if button(ui, &gfx_label, regular(FS_BODY), gfx_tone, h)
+                            .on_hover_text(
+                                "Pause hidden 3D/video rendering and free GPU memory for background apps. Turning this OFF immediately restores every app.",
+                            )
+                            .clicked()
+                        {
+                            let mut cfg = snap.config.clone();
+                            cfg.enable_gfx_hook = !cfg.enable_gfx_hook;
+                            app.draft_config.enable_gfx_hook = cfg.enable_gfx_hook;
+                            app.governor.send(WorkerCommand::UpdateConfig(cfg));
+                        }
+
+                        // Instant GPU reset only while hooks are live.
+                        if attached_hooks > 0
+                            && button(
+                                ui,
+                                "Reset GPU",
+                                regular(FS_BODY),
+                                Tone::accent(ACCENT_AMBER, ACCENT_AMBER_BG),
+                                h,
+                            )
+                            .on_hover_text("Immediately detach GPU Saver from all running apps")
+                            .clicked()
+                        {
+                            app.draft_config.enable_gfx_hook = false;
+                            app.governor.send(WorkerCommand::UnloadAllHooks);
+                        }
+                    },
+                    |ui, app| {
+                        if button(
+                            ui,
+                            "Wake All",
+                            regular(FS_BODY),
+                            Tone::accent(ACCENT_ROSE, ACCENT_ROSE_BG),
+                            h,
                         )
+                        .on_hover_text("Immediately wake every paused app and undo all limits")
                         .clicked()
-                    {
-                        let mut cfg = snap.config.clone();
-                        cfg.enable_gfx_hook = !cfg.enable_gfx_hook;
-                        self.draft_config.enable_gfx_hook = cfg.enable_gfx_hook;
-                        self.governor.send(WorkerCommand::UpdateConfig(cfg));
-                    }
-
-                    // Show instant GPU reset button only when hooks are currently live.
-                    if attached_hooks > 0 {
-                        let unload_btn = egui::Button::new(
-                            RichText::new("Reset GPU").size(11.5).color(ACCENT_AMBER),
-                        )
-                        .fill(ACCENT_AMBER_BG.linear_multiply(0.65))
-                        .stroke(Stroke::new(1.0, ACCENT_AMBER.linear_multiply(0.45)))
-                        .corner_radius(CornerRadius::same(7));
-                        if ui
-                            .add(unload_btn)
-                            .on_hover_text(
-                                "Immediately detach GPU Saver from all running apps",
-                            )
-                            .clicked()
                         {
-                            self.draft_config.enable_gfx_hook = false;
-                            self.governor.send(WorkerCommand::UnloadAllHooks);
+                            app.governor.send(WorkerCommand::ThawAll);
                         }
-                    }
+                        ui.add_space(WAKE_GAP);
 
-                    // Right-aligned navigation + Wake All.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let thaw_btn = egui::Button::new(
-                            RichText::new("Wake All").size(11.5).color(ACCENT_ROSE),
-                        )
-                        .fill(ACCENT_ROSE_BG.linear_multiply(0.6))
-                        .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.45)))
-                        .corner_radius(CornerRadius::same(7));
-                        if ui
-                            .add(thaw_btn)
-                            .on_hover_text(
-                                "Immediately wake every paused app and undo all limits",
-                            )
-                            .clicked()
+                        for (tab, label) in [(PageTab::Settings, "Settings"), (PageTab::Monitor, "Apps")]
                         {
-                            self.governor.send(WorkerCommand::ThawAll);
-                        }
-
-                        for (tab, label) in [
-                            (PageTab::Settings, "Settings"),
-                            (PageTab::Monitor, "Apps"),
-                        ] {
-                            let active = self.active_tab == tab;
-                            let b = egui::Button::new(
-                                RichText::new(label)
-                                    .size(12.0)
-                                    .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
-                            )
-                            .fill(if active {
-                                BG_SURFACE_ELEVATED
+                            let tone = if app.active_tab == tab {
+                                Tone::RAISED
                             } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(if active {
-                                Stroke::new(1.0, BORDER_STRONG)
-                            } else {
-                                Stroke::NONE
-                            })
-                            .corner_radius(CornerRadius::same(7));
-                            if ui.add(b).clicked() {
-                                self.active_tab = tab;
-                                if tab == PageTab::Settings {
-                                    self.draft_config = snap.config.clone();
-                                    self.start_with_windows = is_start_with_windows_enabled();
-                                }
+                                Tone::QUIET
+                            };
+                            if button(ui, label, regular(FS_BODY), tone, h).clicked() {
+                                app.open_tab(tab, snap);
                             }
                         }
-                    });
-                });
+                    },
+                );
             });
     }
 
-    fn render_monitor_page(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
+    fn render_monitor_page(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
         if let Some(banner) = &snap.status_banner {
             Frame::new()
                 .fill(ACCENT_CYAN_BG.linear_multiply(0.65))
                 .stroke(Stroke::new(1.0, ACCENT_CYAN.linear_multiply(0.4)))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 6))
+                .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(banner).size(11.5).color(TEXT_PRIMARY));
-                    });
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(banner)
+                            .font(regular(FS_BODY))
+                            .color(TEXT_PRIMARY),
+                    );
                 });
-            ui.add_space(8.0);
         }
 
-        self.render_hero_metrics(ui, snap);
-        ui.add_space(10.0);
+        render_hero_metrics(ui, snap);
+        ui.add_space(4.0);
         self.render_filter_toolbar(ui, snap);
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         self.render_app_groups(ui, snap);
     }
 
-    fn render_hero_metrics(&self, ui: &mut egui::Ui, snap: &UiSnapshot) {
-        let s = &snap.summary;
-        let saved_pct = if s.total_baseline_bytes > 0 {
-            (s.total_saved_bytes as f64 / s.total_baseline_bytes as f64) * 100.0
-        } else {
-            0.0
-        };
-        let attached_hooks: usize = s
-            .processes
-            .iter()
-            .filter(|p| p.hook.is_some_and(|h| h.attached))
-            .count();
-
-        let render_card_ram = |ui: &mut egui::Ui| {
-            responsive_metric_card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("RAM FREED")
-                            .size(10.0)
-                            .color(TEXT_MUTED)
-                            .strong(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        pill(
-                            ui,
-                            &format!("-{saved_pct:.1}%"),
-                            ACCENT_EMERALD,
-                            ACCENT_EMERALD_BG,
-                        );
-                    });
-                });
-                ui.label(
-                    RichText::new(format_mem(s.total_saved_bytes))
-                        .font(FontId::monospace(21.0))
-                        .strong()
-                        .color(ACCENT_EMERALD),
-                );
-                ui.add_space(2.0);
-                draw_sparkline(ui, &snap.history, ACCENT_EMERALD);
-            });
-        };
-
-        let render_card_ws = |ui: &mut egui::Ui| {
-            responsive_metric_card(ui, |ui| {
-                ui.label(
-                    RichText::new("MEMORY USED")
-                        .size(10.0)
-                        .color(TEXT_MUTED)
-                        .strong(),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format_mem(s.total_current_bytes))
-                            .font(FontId::monospace(20.0))
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(format!("/ {}", format_mem(s.total_baseline_bytes)))
-                            .font(FontId::monospace(11.5))
-                            .color(TEXT_MUTED),
-                    );
-                });
-                ui.add_space(5.0);
-                draw_state_distribution_bar(ui, s);
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "{} processes · {} reserved",
-                        s.total_managed,
-                        format_mem(s.total_commit_bytes)
-                    ))
-                    .size(10.5)
-                    .color(TEXT_SECONDARY),
-                );
-            });
-        };
-
-        let render_card_states = |ui: &mut egui::Ui| {
-            responsive_metric_card(ui, |ui| {
-                ui.label(
-                    RichText::new("APP STATES")
-                        .size(10.0)
-                        .color(TEXT_MUTED)
-                        .strong(),
-                );
-                ui.add_space(5.0);
-                egui::Grid::new("state_counts_grid")
-                    .num_columns(2)
-                    .spacing(Vec2::new(10.0, 6.0))
-                    .show(ui, |ui| {
-                        state_counter(ui, ACCENT_VIOLET, "Paused", s.frozen_count);
-                        state_counter(
-                            ui,
-                            ACCENT_AMBER,
-                            "Slimmed",
-                            s.trimmed_count + s.throttled_count,
-                        );
-                        ui.end_row();
-                        state_counter(ui, ACCENT_CYAN, "Audio", s.audio_only_count);
-                        state_counter(ui, ACCENT_EMERALD, "Active", s.active_count);
-                        ui.end_row();
-                    });
-            });
-        };
-
-        let render_card_gfx = |ui: &mut egui::Ui| {
-            responsive_metric_card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("BACKGROUND GPU & CPU")
-                            .size(10.0)
-                            .color(TEXT_MUTED)
-                            .strong(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if s.total_presents_blocked > 0 {
-                            pill(ui, "GPU SAVER", ACCENT_VIOLET, ACCENT_VIOLET_BG);
-                        } else if s.cpu_capped_count > 0 {
-                            pill(ui, "CPU SAVER", ACCENT_AMBER, ACCENT_AMBER_BG);
-                        } else if attached_hooks > 0 {
-                            pill(ui, "GPU READY", ACCENT_VIOLET, ACCENT_VIOLET_BG);
-                        } else if snap.config.enable_gfx_hook && snap.gfx_dll_available {
-                            pill(ui, "READY", ACCENT_VIOLET, ACCENT_VIOLET_BG);
-                        } else {
-                            pill(ui, "OFF", TEXT_MUTED, BG_INPUT);
-                        }
-                    });
-                });
-                ui.add_space(3.0);
-                if s.total_presents_blocked > 0 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format_count(s.total_presents_blocked))
-                                .font(FontId::monospace(20.0))
-                                .strong()
-                                .color(ACCENT_VIOLET),
-                        );
-                        ui.label(
-                            RichText::new("frames paused")
-                                .size(11.0)
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
-                } else if s.cpu_capped_count > 0 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(s.cpu_capped_count.to_string())
-                                .font(FontId::monospace(20.0))
-                                .strong()
-                                .color(ACCENT_AMBER),
-                        );
-                        ui.label(
-                            RichText::new("background limits active")
-                                .size(11.0)
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
-                } else if attached_hooks > 0 {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(attached_hooks.to_string())
-                                .font(FontId::monospace(20.0))
-                                .strong()
-                                .color(ACCENT_VIOLET),
-                        );
-                        ui.label(
-                            RichText::new("GPU idle (0 frames)")
-                                .size(11.0)
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("0")
-                                .font(FontId::monospace(20.0))
-                                .strong()
-                                .color(TEXT_MUTED),
-                        );
-                        ui.label(
-                            RichText::new("limited right now")
-                                .size(11.0)
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
-                }
-                ui.add_space(3.0);
-                let sub = if s.total_vram_trims > 0 {
-                    format!(
-                        "{} GPU hooks · {} VRAM trims · {} OS-limited",
-                        attached_hooks, s.total_vram_trims, s.cig_blocked_count
-                    )
-                } else {
-                    format!(
-                        "{} GPU hooks · {} OS-limited",
-                        attached_hooks, s.cig_blocked_count
-                    )
-                };
-                ui.label(RichText::new(sub).size(10.5).color(TEXT_MUTED))
-                    .on_hover_text(
-                        "Browsers and Electron apps (Chrome, Discord, Spotify) use Windows sandboxing that blocks graphics hooks — FocusGate automatically caps their background CPU and trims RAM at the OS level instead, while pausing 3D frames & VRAM directly on compatible apps.",
-                    );
-            });
-        };
-
-        // Responsive 4-column strip on wide windows, clean 2x2 grid on narrower/high-DPI viewports.
-        if ui.available_width() >= 980.0 {
-            ui.columns(4, |cols| {
-                render_card_ram(&mut cols[0]);
-                render_card_ws(&mut cols[1]);
-                render_card_states(&mut cols[2]);
-                render_card_gfx(&mut cols[3]);
-            });
-        } else {
-            ui.columns(2, |cols| {
-                render_card_ram(&mut cols[0]);
-                render_card_ws(&mut cols[1]);
-            });
-            ui.add_space(6.0);
-            ui.columns(2, |cols| {
-                render_card_states(&mut cols[0]);
-                render_card_gfx(&mut cols[1]);
-            });
+    fn render_filter_toolbar(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
+        let ignored_count = snap.config.app_rules.iter().filter(|r| r.exempt).count();
+        let ignored_label = format!("Ignored ({ignored_count})");
+        let mut filters: Vec<(AppFilter, String)> = vec![
+            (AppFilter::All, "All".into()),
+            (AppFilter::Contained, "Saved".into()),
+            (AppFilter::Audio, "Audio".into()),
+            (AppFilter::MultiProc, "Multi-Tab".into()),
+        ];
+        if ignored_count > 0 || self.filter == AppFilter::Ignored {
+            filters.push((AppFilter::Ignored, ignored_label));
         }
-    }
+        let h = CONTROL_H;
+        let mut left = vec![SEARCH_W];
+        left.extend(
+            filters
+                .iter()
+                .map(|(_, label)| button_width(ui, label, regular(FS_BODY), h)),
+        );
+        let right = [
+            button_width(ui, "Idle Tabs", regular(FS_BODY), h),
+            dropdown_width(ui, self.sort.label(), h),
+        ];
+        let left_w = row_width(ui, &left);
+        let right_w = row_width(ui, &right);
+        let bg_tabs = snap.config.manage_background_browser_tabs;
 
-    fn render_filter_toolbar(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-
-            Frame::new()
-                .fill(BG_INPUT)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(9, 4))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("Search apps...")
-                            .desired_width(180.0)
-                            .frame(false),
-                    );
-                });
-
-            for (f, label) in [
-                (AppFilter::All, "All"),
-                (AppFilter::Contained, "Saved"),
-                (AppFilter::Audio, "Audio"),
-                (AppFilter::MultiProc, "Multi-Tab"),
-            ] {
-                let selected = self.filter == f;
-                let btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(11.5)
-                        .color(if selected { TEXT_PRIMARY } else { TEXT_SECONDARY }),
-                )
-                .fill(if selected {
-                    BG_SURFACE_ELEVATED
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .stroke(Stroke::new(
-                    1.0,
-                    if selected {
-                        BORDER_STRONG
+        split_row(
+            ui,
+            self,
+            h,
+            left_w,
+            right_w,
+            |ui, app| {
+                input_field(ui, &mut app.search, "Search apps…", SEARCH_W, h, true);
+                for (f, label) in &filters {
+                    let tone = if app.filter == *f {
+                        if *f == AppFilter::Ignored {
+                            Tone::accent(ACCENT_ROSE, ACCENT_ROSE_BG)
+                        } else {
+                            Tone::RAISED
+                        }
+                    } else if *f == AppFilter::Ignored {
+                        Tone {
+                            fg: ACCENT_ROSE,
+                            fill: Color32::TRANSPARENT,
+                            stroke: ACCENT_ROSE.linear_multiply(0.4),
+                        }
                     } else {
-                        BORDER_SUBTLE
-                    },
-                ))
-                .corner_radius(CornerRadius::same(7));
-                if ui.add(btn).clicked() {
-                    self.filter = f;
+                        Tone::OUTLINE
+                    };
+                    if button(ui, label, regular(FS_BODY), tone, h).clicked() {
+                        app.filter = *f;
+                    }
                 }
-            }
+            },
+            |ui, app| {
+                app.sort_dropdown(ui);
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                egui::ComboBox::from_id_salt("app_sort")
-                    .selected_text(match self.sort {
-                        AppSort::Memory => "Sort: Memory",
-                        AppSort::Saved => "Sort: RAM Freed",
-                        AppSort::Name => "Sort: Name",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.sort, AppSort::Memory, "Memory");
-                        ui.selectable_value(&mut self.sort, AppSort::Saved, "RAM Freed");
-                        ui.selectable_value(&mut self.sort, AppSort::Name, "Name");
-                    });
-
-                let bg_tabs = snap.config.manage_background_browser_tabs;
-                if ui
-                    .selectable_label(
-                        bg_tabs,
-                        RichText::new("Idle Tabs")
-                            .size(11.5)
-                            .color(if bg_tabs { ACCENT_EMERALD } else { TEXT_MUTED }),
-                    )
+                let tone = if bg_tabs {
+                    Tone::accent(ACCENT_EMERALD, ACCENT_EMERALD_BG)
+                } else {
+                    Tone::MUTED
+                };
+                if button(ui, "Idle Tabs", regular(FS_BODY), tone, h)
                     .on_hover_text(
                         "Free RAM from quiet background Chrome/Edge/Brave tabs even while your browser is open",
                     )
@@ -626,15 +414,39 @@ impl FocusGateApp {
                 {
                     let mut cfg = snap.config.clone();
                     cfg.manage_background_browser_tabs = !cfg.manage_background_browser_tabs;
-                    self.draft_config.manage_background_browser_tabs =
+                    app.draft_config.manage_background_browser_tabs =
                         cfg.manage_background_browser_tabs;
-                    self.governor.send(WorkerCommand::UpdateConfig(cfg));
+                    app.governor.send(WorkerCommand::UpdateConfig(cfg));
                 }
-            });
-        });
+            },
+        );
     }
 
-    fn render_app_groups(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
+    fn sort_dropdown(&mut self, ui: &mut Ui) {
+        let resp = dropdown(ui, self.sort.label(), CONTROL_H);
+        let popup_id = ui.make_persistent_id("app_sort_popup");
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+        egui::popup_below_widget(
+            ui,
+            popup_id,
+            &resp,
+            PopupCloseBehavior::CloseOnClick,
+            |ui| {
+                ui.set_min_width(resp.rect.width());
+                for (sort, label) in [
+                    (AppSort::Memory, "Memory"),
+                    (AppSort::Saved, "RAM Freed"),
+                    (AppSort::Name, "Name"),
+                ] {
+                    ui.selectable_value(&mut self.sort, sort, label);
+                }
+            },
+        );
+    }
+
+    fn render_app_groups(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
         let mut groups = group_processes_by_app(
             &snap.summary.processes,
             snap.foreground_pid,
@@ -643,6 +455,21 @@ impl FocusGateApp {
         );
 
         let query = self.search.trim().to_ascii_lowercase();
+        let ignored_rules: Vec<AppRule> = snap
+            .config
+            .app_rules
+            .iter()
+            .filter(|r| {
+                r.exempt
+                    && (query.is_empty() || r.exe.to_ascii_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+
+        if self.filter == AppFilter::Ignored && ignored_rules.is_empty() && query.is_empty() {
+            self.filter = AppFilter::All;
+        }
+
         groups.retain(|g| {
             if !query.is_empty()
                 && !g.exe_key.contains(&query)
@@ -660,6 +487,7 @@ impl FocusGateApp {
                 }
                 AppFilter::Audio => g.has_audio || g.audio_only_count > 0,
                 AppFilter::MultiProc => g.processes.len() > 1,
+                AppFilter::Ignored => false,
             }
         });
 
@@ -684,20 +512,21 @@ impl FocusGateApp {
             .unwrap_or(1)
             .max(1);
 
+        let show_ignored_section =
+            matches!(self.filter, AppFilter::All | AppFilter::Ignored) && !ignored_rules.is_empty();
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if groups.is_empty() {
-                    Frame::new()
-                        .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(10))
+                if groups.is_empty() && !show_ignored_section {
+                    card_frame(BG_SURFACE, BORDER_SUBTLE)
                         .inner_margin(Margin::same(24))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new("No matching desktop applications found.")
-                                        .size(13.0)
+                                        .font(regular(FS_BODY))
                                         .color(TEXT_SECONDARY),
                                 );
                             });
@@ -707,14 +536,82 @@ impl FocusGateApp {
 
                 for group in groups {
                     self.render_single_app_card(ui, &group, max_app_ram, snap);
-                    ui.add_space(6.0);
+                }
+
+                if show_ignored_section {
+                    if self.filter == AppFilter::All {
+                        ui.add_space(6.0);
+                        eyebrow(ui, &format!("IGNORED APPS ({})", ignored_rules.len()));
+                    }
+                    for rule in ignored_rules {
+                        self.render_ignored_app_card(ui, &rule);
+                    }
                 }
             });
     }
 
+    fn render_ignored_app_card(&mut self, ui: &mut Ui, rule: &AppRule) {
+        let mut restore_clicked = false;
+        let display = rule
+            .exe
+            .strip_suffix(".exe")
+            .or_else(|| rule.exe.strip_suffix(".EXE"))
+            .unwrap_or(&rule.exe);
+        let note = "FocusGate won't slow, free RAM, or pause this app";
+
+        card_frame(BG_SURFACE, ACCENT_ROSE.linear_multiply(0.32))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+                let left_w = row_width(
+                    ui,
+                    &[
+                        text_width(ui, display, semibold(FS_EMPH)),
+                        text_width(ui, &rule.exe, regular(FS_SMALL)),
+                        pill_width(ui, "IGNORED"),
+                    ],
+                );
+                let right_w = button_width(ui, "Restore", semibold(FS_SMALL), CHIP_H);
+
+                split_row(
+                    ui,
+                    &mut restore_clicked,
+                    APP_ROW_H,
+                    left_w,
+                    right_w,
+                    |ui, _| {
+                        text(ui, display, semibold(FS_EMPH), TEXT_PRIMARY);
+                        text(ui, &rule.exe, regular(FS_SMALL), TEXT_MUTED);
+                        pill(ui, "IGNORED", ACCENT_ROSE, ACCENT_ROSE_BG);
+                    },
+                    |ui, clicked| {
+                        *clicked = button(
+                            ui,
+                            "Restore",
+                            semibold(FS_SMALL),
+                            Tone::accent(ACCENT_EMERALD, ACCENT_EMERALD_BG),
+                            CHIP_H,
+                        )
+                        .on_hover_text("Stop ignoring this app and let FocusGate manage it again")
+                        .clicked();
+                    },
+                );
+
+                text(ui, note, regular(FS_SMALL), TEXT_MUTED);
+            });
+
+        if restore_clicked {
+            let mut next = rule.clone();
+            next.exempt = false;
+            self.governor.send(WorkerCommand::UpsertAppRule(next));
+        }
+    }
+
     fn render_single_app_card(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &mut Ui,
         group: &AppGroupView,
         max_app_ram: u64,
         snap: &UiSnapshot,
@@ -751,136 +648,107 @@ impl FocusGateApp {
             0.0
         };
 
-        Frame::new()
-            .fill(if expanded {
-                BG_SURFACE_ELEVATED
-            } else {
-                BG_SURFACE
-            })
-            .stroke(Stroke::new(1.0, border_col))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 9))
+        let fill = if expanded {
+            BG_SURFACE_ELEVATED
+        } else {
+            BG_SURFACE
+        };
+        let mut toggle_expanded = false;
+        let mut rule_update: Option<AppRule> = None;
+
+        card_frame(fill, border_col)
+            .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                // Row 1: App identity (left) + RAM readout & progress bar (right).
-                ui.horizontal_wrapped(|ui| {
-                    if draw_chevron_button(ui, expanded) {
-                        if expanded {
-                            self.expanded_apps.remove(&group.exe_key);
-                        } else {
-                            self.expanded_apps.insert(group.exe_key.clone());
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+                // Row 1: identity (left) + RAM readout & bar (right).
+                let meta = format!(
+                    "{} · {} proc{}",
+                    group.exe_name,
+                    group.processes.len(),
+                    if group.processes.len() == 1 { "" } else { "s" }
+                );
+                let current = format_mem(group.total_current_bytes);
+                let from = (group.total_saved_bytes > 1024 * 1024)
+                    .then(|| format!("(from {})", format_mem(group.total_baseline_bytes)));
+                let pct = (saved_pct >= 1.0).then(|| format!("-{saved_pct:.0}%"));
+
+                let left_w = row_width(
+                    ui,
+                    &[
+                        DISCLOSURE_W,
+                        text_width(ui, &group.display_name, semibold(FS_EMPH)),
+                        text_width(ui, &meta, regular(FS_SMALL)),
+                    ],
+                );
+                let mut right = vec![RAM_BAR_W, text_width(ui, &current, regular(FS_EMPH))];
+                if let Some(f) = &from {
+                    right.push(text_width(ui, f, regular(FS_SMALL)));
+                }
+                if let Some(p) = &pct {
+                    right.push(text_width(ui, p, semibold(FS_SMALL)));
+                }
+                let right_w = row_width(ui, &right);
+
+                split_row(
+                    ui,
+                    &mut toggle_expanded,
+                    APP_ROW_H,
+                    left_w,
+                    right_w,
+                    |ui, toggle| {
+                        if disclosure(ui, expanded).clicked() {
+                            *toggle = true;
                         }
-                    }
-
-                    ui.label(
-                        RichText::new(&group.display_name)
-                            .size(13.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {} proc{}",
-                            group.exe_name,
-                            group.processes.len(),
-                            if group.processes.len() == 1 { "" } else { "s" }
-                        ))
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                    );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        text(ui, &group.display_name, semibold(FS_EMPH), TEXT_PRIMARY);
+                        text(ui, &meta, regular(FS_SMALL), TEXT_MUTED);
+                    },
+                    |ui, _| {
                         draw_app_ram_bar(
                             ui,
                             group.total_current_bytes,
                             group.total_baseline_bytes,
                             max_app_ram,
                         );
-                        ui.add_space(6.0);
-
-                        if group.total_saved_bytes > 1024 * 1024 {
-                            ui.label(
-                                RichText::new(format!(
-                                    "(from {})",
-                                    format_mem(group.total_baseline_bytes),
-                                ))
-                                .font(FontId::monospace(10.5))
-                                .color(TEXT_MUTED),
-                            );
+                        if let Some(f) = &from {
+                            text(ui, f, regular(FS_SMALL), TEXT_MUTED);
                         }
-
-                        ui.label(
-                            RichText::new(format_mem(group.total_current_bytes))
-                                .font(FontId::monospace(12.5))
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-
-                        if saved_pct >= 1.0 {
-                            ui.label(
-                                RichText::new(format!("-{saved_pct:.0}%"))
-                                    .font(FontId::monospace(11.5))
-                                    .strong()
-                                    .color(ACCENT_EMERALD),
-                            );
+                        text(ui, &current, regular(FS_EMPH), TEXT_PRIMARY);
+                        if let Some(p) = &pct {
+                            text(ui, p, semibold(FS_SMALL), ACCENT_EMERALD);
                         }
-                    });
-                });
+                    },
+                );
 
-                ui.add_space(4.0);
+                // Row 2: status badges (left, aligned under the name) + per-app toggles (right).
+                let badges = app_badges(group, snap);
+                let indent = DISCLOSURE_W + ui.spacing().item_spacing.x;
+                let badge_widths: Vec<f32> = badges.iter().map(|b| b.width(ui)).collect();
+                let left_w = indent + row_width(ui, &badge_widths);
+                let right_w = row_width(
+                    ui,
+                    &[
+                        toggle_chip_width(ui, "Pause"),
+                        toggle_chip_width(ui, "GPU Saver"),
+                        toggle_chip_width(ui, "Ignore"),
+                    ],
+                );
 
-                // Row 2: Status badges (left) + quick per-app controls (right).
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(24.0);
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-
-                    if group.is_focused {
-                        pill(ui, "ACTIVE", ACCENT_EMERALD, ACCENT_EMERALD_BG);
-                    } else if group.is_hovered && snap.config.unfreeze_on_hover {
-                        pill(ui, "HOVER", ACCENT_CYAN, ACCENT_CYAN_BG);
-                    }
-                    if group.has_work {
-                        pill(ui, "BUSY", ACCENT_EMERALD, ACCENT_EMERALD_BG).on_hover_text(
-                            "Active download, build, or background job — left untouched by FocusGate",
-                        );
-                    }
-                    if group.has_audio || group.audio_only_count > 0 {
-                        pill(ui, "PLAYING AUDIO", ACCENT_CYAN, ACCENT_CYAN_BG);
-                        draw_audio_vu_bar(ui, group.max_audio_peak);
-                    }
-                    if group.hook_attached_count > 0 {
-                        let gpu_tag = if group.presents_blocked > 0 {
-                            format!("GPU PAUSED ({})", format_count(group.presents_blocked))
-                        } else {
-                            "GPU READY".into()
-                        };
-                        pill(ui, &gpu_tag, ACCENT_VIOLET, ACCENT_VIOLET_BG);
-                    } else if group.cpu_capped_count > 0 {
-                        pill(ui, "CPU LIMITED", ACCENT_AMBER, ACCENT_AMBER_BG);
-                    }
-                    if group.frozen_count > 0 {
-                        let txt = if group.processes.len() > 1 {
-                            format!("{} PAUSED", group.frozen_count)
-                        } else {
-                            "PAUSED".into()
-                        };
-                        pill(ui, &txt, ACCENT_VIOLET, ACCENT_VIOLET_BG);
-                    }
-                    if group.trimmed_count > 0 {
-                        let txt = if group.processes.len() > 1 {
-                            format!("{} SLIMMED", group.trimmed_count)
-                        } else {
-                            "SLIMMED".into()
-                        };
-                        pill(ui, &txt, ACCENT_AMBER, ACCENT_AMBER_BG);
-                    } else if group.throttled_count > 0 {
-                        pill(ui, "SLOWED", ACCENT_AMBER, ACCENT_AMBER_BG);
-                    }
-                    if group.has_clipboard {
-                        pill(ui, "CLIPBOARD", TEXT_SECONDARY, BG_INPUT);
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if mini_toggle_chip(
+                split_row(
+                    ui,
+                    &mut rule_update,
+                    CHIP_H,
+                    left_w,
+                    right_w,
+                    |ui, _| {
+                        ui.add_space(indent);
+                        for badge in &badges {
+                            badge.show(ui);
+                        }
+                    },
+                    |ui, update| {
+                        if toggle_chip(
                             ui,
                             "Ignore",
                             rule.exempt,
@@ -890,9 +758,9 @@ impl FocusGateApp {
                         ) {
                             let mut next = rule.clone();
                             next.exempt = !next.exempt;
-                            self.governor.send(WorkerCommand::UpsertAppRule(next));
+                            *update = Some(next);
                         }
-                        if mini_toggle_chip(
+                        if toggle_chip(
                             ui,
                             "GPU Saver",
                             rule.allow_gfx_hook,
@@ -902,9 +770,9 @@ impl FocusGateApp {
                         ) {
                             let mut next = rule.clone();
                             next.allow_gfx_hook = !next.allow_gfx_hook;
-                            self.governor.send(WorkerCommand::UpsertAppRule(next));
+                            *update = Some(next);
                         }
-                        if mini_toggle_chip(
+                        if toggle_chip(
                             ui,
                             "Pause",
                             rule.allow_freeze,
@@ -914,571 +782,371 @@ impl FocusGateApp {
                         ) {
                             let mut next = rule.clone();
                             next.allow_freeze = !next.allow_freeze;
-                            self.governor.send(WorkerCommand::UpsertAppRule(next));
+                            *update = Some(next);
                         }
-                    });
-                });
+                    },
+                );
 
-                // Expanded child process table with horizontal scroll protection.
                 if expanded {
-                    ui.add_space(6.0);
                     ui.separator();
-                    ui.add_space(4.0);
+                    render_process_table(ui, group, snap.mode);
+                }
+            });
 
-                    egui::ScrollArea::horizontal()
-                        .id_salt(format!("proc_scroll_{}", group.exe_key))
-                        .show(ui, |ui| {
-                            egui::Grid::new(format!("proc_grid_{}", group.exe_key))
-                                .num_columns(7)
-                                .spacing(Vec2::new(12.0, 5.0))
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    for hdr in [
-                                        "PID", "TYPE", "STATUS", "GPU", "BEFORE", "NOW", "NOTES",
-                                    ] {
-                                        ui.label(
-                                            RichText::new(hdr)
-                                                .font(FontId::monospace(10.0))
-                                                .color(TEXT_MUTED)
-                                                .strong(),
-                                        );
-                                    }
-                                    ui.end_row();
+        if toggle_expanded {
+            if expanded {
+                self.expanded_apps.remove(&group.exe_key);
+            } else {
+                self.expanded_apps.insert(group.exe_key.clone());
+            }
+        }
+        if let Some(next) = rule_update {
+            self.governor.send(WorkerCommand::UpsertAppRule(next));
+        }
+    }
 
-                                    for p in &group.processes {
-                                        let shown_state = if snap.mode == EnforceMode::Observe {
-                                            p.desired_state
-                                        } else {
-                                            p.state
-                                        };
-                                        let (st_fg, st_bg) = state_colors(shown_state);
+    fn render_settings_page(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Title row.
+                let left_w = row_width(
+                    ui,
+                    &[
+                        text_width(ui, "Settings", semibold(FS_PAGE_TITLE)),
+                        pill_width(ui, "AUTO-SAVED"),
+                    ],
+                );
+                let right_w = button_width(ui, "Reset Defaults", regular(FS_BODY), CONTROL_H);
+                let mut reset = false;
+                split_row(
+                    ui,
+                    &mut reset,
+                    CONTROL_H,
+                    left_w,
+                    right_w,
+                    |ui, _| {
+                        text(ui, "Settings", semibold(FS_PAGE_TITLE), TEXT_PRIMARY);
+                        pill(ui, "AUTO-SAVED", ACCENT_EMERALD, ACCENT_EMERALD_BG);
+                    },
+                    |ui, reset| {
+                        *reset = button(
+                            ui,
+                            "Reset Defaults",
+                            regular(FS_BODY),
+                            Tone {
+                                fg: TEXT_SECONDARY,
+                                fill: BG_SURFACE_ELEVATED,
+                                stroke: BORDER_SUBTLE,
+                            },
+                            CONTROL_H,
+                        )
+                        .on_hover_text("Restore recommended default timings, toggles, and app rules")
+                        .clicked();
+                    },
+                );
+                if reset {
+                    self.draft_config = PolicyConfig::default();
+                    self.apply_draft_live();
+                    self.governor
+                        .send(WorkerCommand::SaveConfig(self.config_path.clone()));
+                }
 
-                                        ui.label(
-                                            RichText::new(p.pid.to_string())
-                                                .font(FontId::monospace(11.0))
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        ui.label(
-                                            RichText::new(friendly_role_label(p.role))
-                                                .font(FontId::monospace(10.5))
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        pill(ui, friendly_state_label(shown_state), st_fg, st_bg);
-                                        match p.gfx_mode {
-                                            GfxGateMode::Passthrough => {
-                                                ui.label(
-                                                    RichText::new("-")
-                                                        .font(FontId::monospace(10.5))
-                                                        .color(TEXT_MUTED),
-                                                );
-                                            }
-                                            GfxGateMode::NullifyOccluded
-                                            | GfxGateMode::NullifyPaced => {
-                                                pill(
-                                                    ui,
-                                                    "PAUSED",
-                                                    ACCENT_VIOLET,
-                                                    ACCENT_VIOLET_BG,
-                                                );
-                                            }
-                                        }
-                                        ui.label(
-                                            RichText::new(format_mem(p.baseline_ws_bytes))
-                                                .font(FontId::monospace(11.0))
-                                                .color(TEXT_MUTED),
-                                        );
-                                        ui.label(
-                                            RichText::new(format_mem(p.working_set_bytes))
-                                                .font(FontId::monospace(11.0))
-                                                .color(if p.saved_bytes() > 2 * 1024 * 1024 {
-                                                    ACCENT_EMERALD
-                                                } else {
-                                                    TEXT_PRIMARY
-                                                }),
-                                        );
+                ui.add_space(4.0);
+                self.render_presets(ui);
+                ui.add_space(4.0);
 
-                                        let mut detail = Vec::new();
-                                        if p.audio_active {
-                                            detail.push(format!("audio {:.0}%", p.audio_peak * 100.0));
-                                        }
-                                        if p.is_clipboard_owner {
-                                            detail.push("clipboard".into());
-                                        }
-                                        if let Some(h) = p.hook {
-                                            if h.attached {
-                                                detail.push(format!(
-                                                    "gpu hook: {} paused / {} vram",
-                                                    h.presents_blocked, h.vram_trims
-                                                ));
-                                            }
-                                            if h.cpu_capped {
-                                                detail.push("cpu limited".into());
-                                            }
-                                            if h.cig_blocked {
-                                                detail.push("sandboxed (OS limit)".into());
-                                            }
-                                        }
-                                        ui.label(
-                                            RichText::new(detail.join(" · "))
-                                                .size(10.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
+                let mut changed = false;
+                let mut start_with_win = self.start_with_windows;
+                let mut startup_toggled = false;
+                let gfx_dll_available = snap.gfx_dll_available;
+
+                if ui.available_width() >= SETTINGS_TWO_COLUMN_MIN_W {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.columns(2, |cols| {
+                            general_card(
+                                &mut cols[0],
+                                &mut self.draft_config,
+                                gfx_dll_available,
+                                &mut start_with_win,
+                                &mut changed,
+                                &mut startup_toggled,
+                            );
+                            changed |= timings_card(&mut cols[1], &mut self.draft_config);
                         });
+                    });
+                } else {
+                    general_card(
+                        ui,
+                        &mut self.draft_config,
+                        gfx_dll_available,
+                        &mut start_with_win,
+                        &mut changed,
+                        &mut startup_toggled,
+                    );
+                    changed |= timings_card(ui, &mut self.draft_config);
+                }
+
+                if startup_toggled && set_start_with_windows_enabled(start_with_win).is_ok() {
+                    self.start_with_windows = start_with_win;
+                }
+
+                ui.add_space(4.0);
+                changed |= self.render_rules_card(ui);
+                ui.add_space(4.0);
+                changed |= self.render_advanced_card(ui, snap);
+
+                if changed {
+                    self.apply_draft_live();
                 }
             });
     }
 
-    fn render_settings_page(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Settings")
-                        .size(17.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                pill(ui, "AUTO-SAVED", ACCENT_EMERALD, ACCENT_EMERALD_BG);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let reset_btn = egui::Button::new(
-                        RichText::new("Reset Defaults")
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    )
-                    .fill(BG_SURFACE_ELEVATED)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(7));
-                    if ui
-                        .add(reset_btn)
-                        .on_hover_text("Restore recommended default timings, toggles, and app rules")
+    fn render_presets(&mut self, ui: &mut Ui) {
+        type Preset = (&'static str, &'static str, Color32, Color32, fn(&mut PolicyConfig));
+        let presets: [Preset; 3] = [
+            (
+                "Balanced (Recommended)",
+                "Fast RAM savings, wake on hover, safe for multitasking",
+                ACCENT_EMERALD,
+                ACCENT_EMERALD_BG,
+                |c| {
+                    c.throttle_delay_ms = 2_000;
+                    c.trim_delay_ms = 8_000;
+                    c.freeze_delay_ms = 20_000;
+                    c.bg_tab_freeze_delay_ms = 5_000;
+                    c.unfreeze_on_hover = true;
+                    c.manage_background_browser_tabs = true;
+                    c.respect_visible_windows = false;
+                },
+            ),
+            (
+                "Aggressive (Max RAM)",
+                "Reclaim memory almost immediately when you switch away",
+                ACCENT_VIOLET,
+                ACCENT_VIOLET_BG,
+                |c| {
+                    c.throttle_delay_ms = 1_000;
+                    c.trim_delay_ms = 4_000;
+                    c.freeze_delay_ms = 10_000;
+                    c.bg_tab_freeze_delay_ms = 3_000;
+                    c.unfreeze_on_hover = true;
+                    c.manage_background_browser_tabs = true;
+                    c.respect_visible_windows = false;
+                },
+            ),
+            (
+                "Gentle (Multi-Monitor)",
+                "Longer grace period and keeps visible side-by-side windows awake",
+                ACCENT_CYAN,
+                ACCENT_CYAN_BG,
+                |c| {
+                    c.throttle_delay_ms = 5_000;
+                    c.trim_delay_ms = 15_000;
+                    c.freeze_delay_ms = 45_000;
+                    c.bg_tab_freeze_delay_ms = 15_000;
+                    c.unfreeze_on_hover = true;
+                    c.manage_background_browser_tabs = true;
+                    c.respect_visible_windows = true;
+                },
+            ),
+        ];
+
+        let mut chosen: Option<fn(&mut PolicyConfig)> = None;
+        settings_card(ui, |ui| {
+            eyebrow(ui, "QUICK PRESETS");
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = HEADER_CTRL_H;
+                ui.horizontal_wrapped(|ui| {
+                    for (name, tip, fg, bg, apply_fn) in presets {
+                        if button(
+                            ui,
+                            name,
+                            semibold(FS_BODY),
+                            Tone::accent(fg, bg),
+                            HEADER_CTRL_H,
+                        )
+                        .on_hover_text(tip)
                         .clicked()
-                    {
-                        self.draft_config = PolicyConfig::default();
-                        self.apply_draft_live();
-                        self.governor
-                            .send(WorkerCommand::SaveConfig(self.config_path.clone()));
+                        {
+                            chosen = Some(apply_fn);
+                        }
                     }
                 });
             });
+        });
+        if let Some(apply_fn) = chosen {
+            apply_fn(&mut self.draft_config);
+            self.apply_draft_live();
+        }
+    }
 
-            ui.add_space(10.0);
-
-            // One-click presets card for instant setup.
-            Frame::new()
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("QUICK PRESETS")
-                            .size(10.5)
-                            .strong()
-                            .color(TEXT_MUTED),
+    fn render_rules_card(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        settings_card(ui, |ui| {
+            let right_w = row_width(
+                ui,
+                &[
+                    RULE_INPUT_W,
+                    button_width(ui, "+ Add App", regular(FS_BODY), CHIP_H + 4.0),
+                ],
+            );
+            let mut add_requested = false;
+            split_row(
+                ui,
+                &mut self.new_rule_exe,
+                CHIP_H + 4.0,
+                eyebrow_width(ui, "APP RULES"),
+                right_w,
+                |ui, _| {
+                    eyebrow(ui, "APP RULES");
+                },
+                |ui, new_exe| {
+                    add_requested |= button(
+                        ui,
+                        "+ Add App",
+                        regular(FS_BODY),
+                        Tone::RAISED,
+                        CHIP_H + 4.0,
+                    )
+                    .clicked();
+                    let field = input_field(
+                        ui,
+                        new_exe,
+                        "e.g. game.exe",
+                        RULE_INPUT_W,
+                        CHIP_H + 4.0,
+                        false,
                     );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                        let presets: [(&str, &str, Color32, Color32, fn(&mut PolicyConfig)); 3] = [
-                            (
-                                "Balanced (Recommended)",
-                                "Fast RAM savings, wake on hover, safe for multitasking",
-                                ACCENT_EMERALD,
-                                ACCENT_EMERALD_BG,
-                                |c| {
-                                    c.throttle_delay_ms = 2_000;
-                                    c.trim_delay_ms = 8_000;
-                                    c.freeze_delay_ms = 20_000;
-                                    c.bg_tab_freeze_delay_ms = 5_000;
-                                    c.unfreeze_on_hover = true;
-                                    c.manage_background_browser_tabs = true;
-                                    c.respect_visible_windows = false;
-                                },
-                            ),
-                            (
-                                "Aggressive (Max RAM)",
-                                "Reclaim memory almost immediately when you switch away",
-                                ACCENT_VIOLET,
-                                ACCENT_VIOLET_BG,
-                                |c| {
-                                    c.throttle_delay_ms = 1_000;
-                                    c.trim_delay_ms = 4_000;
-                                    c.freeze_delay_ms = 10_000;
-                                    c.bg_tab_freeze_delay_ms = 3_000;
-                                    c.unfreeze_on_hover = true;
-                                    c.manage_background_browser_tabs = true;
-                                    c.respect_visible_windows = false;
-                                },
-                            ),
-                            (
-                                "Gentle (Multi-Monitor)",
-                                "Longer grace period and keeps visible side-by-side windows awake",
-                                ACCENT_CYAN,
-                                ACCENT_CYAN_BG,
-                                |c| {
-                                    c.throttle_delay_ms = 5_000;
-                                    c.trim_delay_ms = 15_000;
-                                    c.freeze_delay_ms = 45_000;
-                                    c.bg_tab_freeze_delay_ms = 15_000;
-                                    c.unfreeze_on_hover = true;
-                                    c.manage_background_browser_tabs = true;
-                                    c.respect_visible_windows = true;
-                                },
-                            ),
-                        ];
-                        for (name, tip, fg, bg, apply_fn) in presets {
-                            let btn = egui::Button::new(
-                                RichText::new(name).size(12.0).strong().color(fg),
-                            )
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0, fg.linear_multiply(0.45)))
-                            .corner_radius(CornerRadius::same(7));
-                            if ui.add(btn).on_hover_text(tip).clicked() {
-                                apply_fn(&mut self.draft_config);
-                                self.apply_draft_live();
-                            }
-                        }
+                    add_requested |=
+                        field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                },
+            );
+
+            if add_requested {
+                let exe = self.new_rule_exe.trim().to_string();
+                if !exe.is_empty()
+                    && !self
+                        .draft_config
+                        .app_rules
+                        .iter()
+                        .any(|r| r.exe.eq_ignore_ascii_case(&exe))
+                {
+                    self.draft_config.app_rules.push(AppRule {
+                        exe,
+                        exempt: false,
+                        allow_freeze: true,
+                        allow_gfx_hook: false,
+                        freeze_delay_ms: None,
+                        heartbeat_pulse_ms: None,
                     });
-                });
-
-            ui.add_space(10.0);
-
-            let mut changed = false;
-
-            let mut start_with_win = self.start_with_windows;
-            let mut startup_toggled = false;
-
-            let render_behavior = |ui: &mut egui::Ui,
-                                   cfg: &mut PolicyConfig,
-                                   changed: &mut bool,
-                                   start_win: &mut bool,
-                                   startup_changed: &mut bool| {
-                Frame::new()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("GENERAL")
-                                .size(10.5)
-                                .strong()
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(6.0);
-                        if ui
-                            .checkbox(start_win, "Start FocusGate automatically with Windows")
-                            .changed()
-                        {
-                            *startup_changed = true;
-                        }
-                        *changed |= ui
-                            .checkbox(
-                                &mut cfg.unfreeze_on_hover,
-                                "Wake apps immediately when your mouse hovers over them",
-                            )
-                            .changed();
-                        *changed |= ui
-                            .checkbox(
-                                &mut cfg.manage_background_browser_tabs,
-                                "Free RAM from idle Chrome / Edge / Brave tabs while browsing",
-                            )
-                            .changed();
-                        *changed |= ui
-                            .checkbox(
-                                &mut cfg.respect_visible_windows,
-                                "Keep visible side-by-side windows awake",
-                            )
-                            .changed();
-                        *changed |= ui
-                            .checkbox(
-                                &mut cfg.enable_gfx_hook,
-                                "Enable GPU Saver (pause hidden 3D/video rendering & free VRAM)",
-                            )
-                            .changed();
-                        *changed |= ui
-                            .checkbox(
-                                &mut cfg.gfx_hook_allowlist_only,
-                                "Only use GPU Saver on apps listed below",
-                            )
-                            .changed();
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(if snap.gfx_dll_available {
-                                "GPU Saver helper ready — detaches cleanly whenever turned off."
-                            } else {
-                                "focusgate_gfx_hook.dll not found next to focusgate-ui.exe."
-                            })
-                            .size(11.0)
-                            .color(if snap.gfx_dll_available {
-                                ACCENT_EMERALD
-                            } else {
-                                ACCENT_AMBER
-                            }),
-                        );
-                    });
-            };
-
-            let render_timings = |ui: &mut egui::Ui, cfg: &mut PolicyConfig, changed: &mut bool| {
-                Frame::new()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("TIMINGS")
-                                .size(10.5)
-                                .strong()
-                                .color(TEXT_MUTED),
-                        );
-                        ui.add_space(6.0);
-                        *changed |= ms_slider(
-                            ui,
-                            "Wait before slowing down",
-                            &mut cfg.throttle_delay_ms,
-                            500..=30_000,
-                        );
-                        *changed |= ms_slider(
-                            ui,
-                            "Wait before freeing RAM",
-                            &mut cfg.trim_delay_ms,
-                            1_000..=60_000,
-                        );
-                        *changed |= ms_slider(
-                            ui,
-                            "Wait before pausing",
-                            &mut cfg.freeze_delay_ms,
-                            2_000..=120_000,
-                        );
-                        *changed |= ms_slider(
-                            ui,
-                            "Wait before pausing idle tabs",
-                            &mut cfg.bg_tab_freeze_delay_ms,
-                            1_000..=60_000,
-                        );
-                        *changed |= ms_slider(
-                            ui,
-                            "Audio grace period",
-                            &mut cfg.audio_holdoff_ms,
-                            500..=15_000,
-                        );
-                        *changed |= ms_slider(
-                            ui,
-                            "Periodic RAM cleanup",
-                            &mut cfg.retrim_interval_ms,
-                            5_000..=120_000,
-                        );
-                    });
-            };
-
-            if ui.available_width() >= 780.0 {
-                ui.columns(2, |cols| {
-                    render_behavior(
-                        &mut cols[0],
-                        &mut self.draft_config,
-                        &mut changed,
-                        &mut start_with_win,
-                        &mut startup_toggled,
-                    );
-                    render_timings(&mut cols[1], &mut self.draft_config, &mut changed);
-                });
-            } else {
-                render_behavior(
-                    ui,
-                    &mut self.draft_config,
-                    &mut changed,
-                    &mut start_with_win,
-                    &mut startup_toggled,
-                );
-                ui.add_space(8.0);
-                render_timings(ui, &mut self.draft_config, &mut changed);
-            }
-
-            if startup_toggled {
-                if set_start_with_windows_enabled(start_with_win).is_ok() {
-                    self.start_with_windows = start_with_win;
+                    self.new_rule_exe.clear();
+                    changed = true;
                 }
             }
 
-            ui.add_space(10.0);
-
-            // Per-App Rules Card.
-            Frame::new()
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(14))
+            let mut remove_idx: Option<usize> = None;
+            egui::ScrollArea::horizontal()
+                .id_salt("rules_scroll")
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("APP RULES")
-                                .size(10.5)
-                                .strong()
-                                .color(TEXT_MUTED),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("+ Add App").clicked() {
-                                let exe = self.new_rule_exe.trim().to_string();
-                                if !exe.is_empty()
-                                    && !self
-                                        .draft_config
-                                        .app_rules
-                                        .iter()
-                                        .any(|r| r.exe.eq_ignore_ascii_case(&exe))
+                    egui::Grid::new("rules_table")
+                        .num_columns(6)
+                        .spacing(Vec2::new(24.0, 0.0))
+                        .min_row_height(32.0)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for h in ["APP", "IGNORE", "ALLOW PAUSE", "GPU SAVER", "KEEP ALIVE", ""]
+                            {
+                                eyebrow(ui, h);
+                            }
+                            ui.end_row();
+
+                            for (idx, rule) in self.draft_config.app_rules.iter_mut().enumerate() {
+                                text(ui, &rule.exe, mono(FS_SMALL), TEXT_PRIMARY);
+                                changed |= ui.checkbox(&mut rule.exempt, "").changed();
+                                changed |= ui.checkbox(&mut rule.allow_freeze, "").changed();
+                                changed |= ui.checkbox(&mut rule.allow_gfx_hook, "").changed();
+                                let mut keep_alive = rule.heartbeat_pulse_ms.is_some();
+                                if ui
+                                    .checkbox(&mut keep_alive, "")
+                                    .on_hover_text(
+                                        "Send a tiny low-RAM pulse every ~28s so chat/music apps (Discord, Slack, Spotify) never disconnect while paused",
+                                    )
+                                    .changed()
                                 {
-                                    self.draft_config.app_rules.push(AppRule {
-                                        exe,
-                                        exempt: false,
-                                        allow_freeze: true,
-                                        allow_gfx_hook: false,
-                                        freeze_delay_ms: None,
-                                        heartbeat_pulse_ms: None,
-                                    });
-                                    self.new_rule_exe.clear();
+                                    rule.heartbeat_pulse_ms = keep_alive.then_some(28_000);
                                     changed = true;
                                 }
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.new_rule_exe)
-                                    .hint_text("e.g. game.exe")
-                                    .desired_width(150.0),
-                            );
-                        });
-                    });
-
-                    ui.add_space(8.0);
-                    let mut remove_idx: Option<usize> = None;
-                    egui::ScrollArea::horizontal().show(ui, |ui| {
-                        egui::Grid::new("rules_table")
-                            .num_columns(6)
-                            .spacing(Vec2::new(14.0, 6.0))
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for h in [
-                                    "APP",
-                                    "IGNORE",
-                                    "ALLOW PAUSE",
-                                    "GPU SAVER",
-                                    "KEEP ALIVE",
-                                    "",
-                                ] {
-                                    ui.label(
-                                        RichText::new(h)
-                                            .font(FontId::monospace(10.0))
-                                            .color(TEXT_MUTED)
-                                            .strong(),
-                                    );
+                                if button(
+                                    ui,
+                                    "Remove",
+                                    regular(FS_SMALL),
+                                    Tone {
+                                        fg: ACCENT_ROSE,
+                                        fill: Color32::TRANSPARENT,
+                                        stroke: ACCENT_ROSE.linear_multiply(0.35),
+                                    },
+                                    CHIP_H,
+                                )
+                                .clicked()
+                                {
+                                    remove_idx = Some(idx);
                                 }
                                 ui.end_row();
-
-                                for (idx, rule) in self.draft_config.app_rules.iter_mut().enumerate()
-                                {
-                                    ui.label(
-                                        RichText::new(&rule.exe)
-                                            .font(FontId::monospace(11.5))
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    if ui.checkbox(&mut rule.exempt, "").changed() {
-                                        changed = true;
-                                    }
-                                    if ui.checkbox(&mut rule.allow_freeze, "").changed() {
-                                        changed = true;
-                                    }
-                                    if ui.checkbox(&mut rule.allow_gfx_hook, "").changed() {
-                                        changed = true;
-                                    }
-                                    let mut keep_alive = rule.heartbeat_pulse_ms.is_some();
-                                    if ui
-                                        .checkbox(&mut keep_alive, "")
-                                        .on_hover_text(
-                                            "Send a tiny low-RAM pulse every ~28s so chat/music apps (Discord, Slack, Spotify) never disconnect while paused",
-                                        )
-                                        .changed()
-                                    {
-                                        rule.heartbeat_pulse_ms =
-                                            if keep_alive { Some(28_000) } else { None };
-                                        changed = true;
-                                    }
-                                    if ui
-                                        .button(
-                                            RichText::new("Remove").size(11.0).color(ACCENT_ROSE),
-                                        )
-                                        .clicked()
-                                    {
-                                        remove_idx = Some(idx);
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                    if let Some(i) = remove_idx {
-                        self.draft_config.app_rules.remove(i);
-                        changed = true;
-                    }
-                });
-
-            ui.add_space(8.0);
-
-            // Collapsible Advanced / Developer section (keeps normal UX uncluttered).
-            Frame::new()
-                .fill(BG_SURFACE)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::CollapsingHeader::new(
-                        RichText::new("Advanced: Local Control API & Config Path")
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    )
-                    .show(ui, |ui| {
-                        ui.add_space(4.0);
-                        changed |= ui
-                            .checkbox(
-                                &mut self.draft_config.api_enabled,
-                                "Enable local HTTP+JSON API (127.0.0.1, restart to rebind)",
-                            )
-                            .changed();
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Port").size(11.5).color(TEXT_SECONDARY));
-                            let mut port_val = self.draft_config.api_port as u32;
-                            if ui
-                                .add(egui::DragValue::new(&mut port_val).range(1024..=65535))
-                                .changed()
-                            {
-                                self.draft_config.api_port = port_val as u16;
-                                changed = true;
-                            }
-                            if let Some(p) = snap.api_bound_port {
-                                pill(
-                                    ui,
-                                    &format!("LIVE http://127.0.0.1:{p}"),
-                                    ACCENT_CYAN,
-                                    ACCENT_CYAN_BG,
-                                );
                             }
                         });
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("Config file: {}", self.config_path.display()))
-                                .font(FontId::monospace(10.5))
-                                .color(TEXT_MUTED),
-                        );
-                    });
                 });
-
-            if changed {
-                self.apply_draft_live();
+            if let Some(i) = remove_idx {
+                self.draft_config.app_rules.remove(i);
+                changed = true;
             }
         });
+        changed
+    }
+
+    fn render_advanced_card(&mut self, ui: &mut Ui, snap: &UiSnapshot) -> bool {
+        let mut changed = false;
+        settings_card(ui, |ui| {
+            egui::CollapsingHeader::new(
+                RichText::new("Advanced: Local Control API & Config Path")
+                    .font(regular(FS_BODY))
+                    .color(TEXT_SECONDARY),
+            )
+            .show(ui, |ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut self.draft_config.api_enabled,
+                        "Enable local HTTP+JSON API (127.0.0.1, restart to rebind)",
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    text(ui, "Port", regular(FS_BODY), TEXT_SECONDARY);
+                    let mut port_val = self.draft_config.api_port as u32;
+                    if ui
+                        .add(egui::DragValue::new(&mut port_val).range(1024..=65535))
+                        .changed()
+                    {
+                        self.draft_config.api_port = port_val as u16;
+                        changed = true;
+                    }
+                    if let Some(p) = snap.api_bound_port {
+                        pill(
+                            ui,
+                            &format!("LIVE http://127.0.0.1:{p}"),
+                            ACCENT_CYAN,
+                            ACCENT_CYAN_BG,
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new(format!("Config file: {}", self.config_path.display()))
+                        .font(mono(FS_SMALL))
+                        .color(TEXT_MUTED),
+                );
+            });
+        });
+        changed
     }
 }
 
@@ -1493,7 +1161,11 @@ impl eframe::App for FocusGateApp {
         self.render_header(ctx, &snap);
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(14)))
+            .frame(
+                Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(16, 14)),
+            )
             .show(ctx, |ui| match self.active_tab {
                 PageTab::Monitor => self.render_monitor_page(ui, &snap),
                 PageTab::Settings => self.render_settings_page(ui, &snap),
@@ -1503,114 +1175,565 @@ impl eframe::App for FocusGateApp {
     }
 }
 
-fn responsive_metric_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn attached_hook_count(snap: &UiSnapshot) -> usize {
+    snap.summary
+        .processes
+        .iter()
+        .filter(|p| p.hook.is_some_and(|h| h.attached))
+        .count()
+}
+
+fn card_frame(fill: Color32, stroke: Color32) -> Frame {
     Frame::new()
-        .fill(BG_SURFACE)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(12))
+}
+
+fn settings_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    card_frame(BG_SURFACE, BORDER_SUBTLE)
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.set_min_height(88.0);
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
 }
 
-fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
-    Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0, fg.linear_multiply(0.35)))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(5, 2))
+fn metric_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    card_frame(BG_SURFACE, BORDER_SUBTLE)
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(9.5).strong().color(fg));
-        })
-        .response
+            ui.set_width(ui.available_width());
+            ui.set_min_height(HERO_CARD_MIN_H);
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 8.0);
+            add_contents(ui);
+        });
 }
 
-fn mini_toggle_chip(
-    ui: &mut egui::Ui,
-    label: &str,
-    active: bool,
-    fg: Color32,
-    bg: Color32,
-    tooltip: &str,
-) -> bool {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(10.5)
-            .color(if active { fg } else { TEXT_MUTED }),
-    )
-    .fill(if active { bg } else { BG_INPUT })
-    .stroke(Stroke::new(
-        1.0,
-        if active {
-            fg.linear_multiply(0.45)
-        } else {
-            BORDER_SUBTLE
+/// Card title with an optional status badge pinned to the right edge.
+fn card_header(ui: &mut Ui, title: &str, badge: Option<(&str, Color32, Color32)>) {
+    let badge_w = badge.map_or(0.0, |(t, _, _)| pill_width(ui, t));
+    split_row(
+        ui,
+        &mut (),
+        PILL_H,
+        eyebrow_width(ui, title),
+        badge_w,
+        |ui, _| {
+            eyebrow(ui, title);
         },
-    ))
-    .corner_radius(CornerRadius::same(6));
-    ui.add(btn).on_hover_text(tooltip).clicked()
+        |ui, _| {
+            if let Some((t, fg, bg)) = badge {
+                pill(ui, t, fg, bg);
+            }
+        },
+    );
 }
 
-fn state_counter(ui: &mut egui::Ui, dot: Color32, label: &str, count: usize) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-        ui.painter().circle_filled(r.center(), 3.2, dot);
-        ui.label(
-            RichText::new(count.to_string())
-                .font(FontId::monospace(13.0))
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        ui.label(RichText::new(label).size(11.0).color(TEXT_SECONDARY));
+fn render_hero_metrics(ui: &mut Ui, snap: &UiSnapshot) {
+    let s = &snap.summary;
+    let saved_pct = if s.total_baseline_bytes > 0 {
+        (s.total_saved_bytes as f64 / s.total_baseline_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let attached_hooks = attached_hook_count(snap);
+
+    let card_ram = |ui: &mut Ui| {
+        metric_card(ui, |ui| {
+            let pct = format!("-{saved_pct:.1}%");
+            card_header(
+                ui,
+                "RAM FREED",
+                Some((&pct, ACCENT_EMERALD, ACCENT_EMERALD_BG)),
+            );
+            text(
+                ui,
+                &format_mem(s.total_saved_bytes),
+                regular(FS_HERO),
+                ACCENT_EMERALD,
+            );
+            draw_sparkline(ui, &snap.history, ACCENT_EMERALD);
+        });
+    };
+
+    let card_memory = |ui: &mut Ui| {
+        metric_card(ui, |ui| {
+            card_header(ui, "MEMORY USED", None);
+            baseline_pair(
+                ui,
+                (&format_mem(s.total_current_bytes), FS_HERO, TEXT_PRIMARY),
+                (
+                    &format!("/ {}", format_mem(s.total_baseline_bytes)),
+                    FS_BODY,
+                    TEXT_MUTED,
+                ),
+            );
+            draw_state_distribution_bar(ui, s);
+            ui.label(
+                RichText::new(format!(
+                    "{} processes · {} reserved",
+                    s.total_managed,
+                    format_mem(s.total_commit_bytes)
+                ))
+                .font(regular(FS_SMALL))
+                .color(TEXT_SECONDARY),
+            );
+        });
+    };
+
+    let card_states = |ui: &mut Ui| {
+        metric_card(ui, |ui| {
+            card_header(ui, "APP STATES", None);
+            ui.columns(2, |c| {
+                state_counter(&mut c[0], ACCENT_VIOLET, "Paused", s.frozen_count);
+                state_counter(
+                    &mut c[1],
+                    ACCENT_AMBER,
+                    "Slimmed",
+                    s.trimmed_count + s.throttled_count,
+                );
+            });
+            ui.columns(2, |c| {
+                state_counter(&mut c[0], ACCENT_CYAN, "Audio", s.audio_only_count);
+                state_counter(&mut c[1], ACCENT_EMERALD, "Active", s.active_count);
+            });
+        });
+    };
+
+    let card_gfx = |ui: &mut Ui| {
+        metric_card(ui, |ui| {
+            let badge = if s.total_presents_blocked > 0 {
+                ("GPU SAVER", ACCENT_VIOLET, ACCENT_VIOLET_BG)
+            } else if s.cpu_capped_count > 0 {
+                ("CPU SAVER", ACCENT_AMBER, ACCENT_AMBER_BG)
+            } else if attached_hooks > 0 {
+                ("GPU READY", ACCENT_VIOLET, ACCENT_VIOLET_BG)
+            } else if snap.config.enable_gfx_hook && snap.gfx_dll_available {
+                ("READY", ACCENT_VIOLET, ACCENT_VIOLET_BG)
+            } else {
+                ("OFF", TEXT_MUTED, BG_INPUT)
+            };
+            card_header(ui, "BACKGROUND GPU & CPU", Some(badge));
+
+            let (value, color, caption) = if s.total_presents_blocked > 0 {
+                (
+                    format_count(s.total_presents_blocked),
+                    ACCENT_VIOLET,
+                    "frames paused",
+                )
+            } else if s.cpu_capped_count > 0 {
+                (
+                    s.cpu_capped_count.to_string(),
+                    ACCENT_AMBER,
+                    "background limits active",
+                )
+            } else if attached_hooks > 0 {
+                (
+                    attached_hooks.to_string(),
+                    ACCENT_VIOLET,
+                    "GPU idle (0 frames)",
+                )
+            } else {
+                ("0".to_string(), TEXT_MUTED, "limited right now")
+            };
+            baseline_pair(
+                ui,
+                (&value, FS_HERO, color),
+                (caption, FS_BODY, TEXT_SECONDARY),
+            );
+
+            let sub = if s.total_vram_trims > 0 {
+                format!(
+                    "{} GPU hooks · {} VRAM trims · {} OS-limited",
+                    attached_hooks, s.total_vram_trims, s.cig_blocked_count
+                )
+            } else {
+                format!(
+                    "{} GPU hooks · {} OS-limited",
+                    attached_hooks, s.cig_blocked_count
+                )
+            };
+            ui.label(RichText::new(sub).font(regular(FS_SMALL)).color(TEXT_MUTED))
+                .on_hover_text(
+                    "Browsers and Electron apps (Chrome, Discord, Spotify) use Windows sandboxing that blocks graphics hooks — FocusGate automatically caps their background CPU and trims RAM at the OS level instead, while pausing 3D frames & VRAM directly on compatible apps.",
+                );
+        });
+    };
+
+    // Four-up strip on wide windows; a 2×2 grid when cards would get too narrow
+    // for their title + badge (narrow windows or 125–150% scaling).
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+        if ui.available_width() >= HERO_FOUR_COLUMN_MIN_W {
+            ui.columns(4, |cols| {
+                card_ram(&mut cols[0]);
+                card_memory(&mut cols[1]);
+                card_states(&mut cols[2]);
+                card_gfx(&mut cols[3]);
+            });
+        } else {
+            ui.columns(2, |cols| {
+                card_ram(&mut cols[0]);
+                card_memory(&mut cols[1]);
+            });
+            ui.columns(2, |cols| {
+                card_states(&mut cols[0]);
+                card_gfx(&mut cols[1]);
+            });
+        }
     });
 }
 
-fn draw_chevron_button(ui: &mut egui::Ui, expanded: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-    let col = if resp.hovered() {
-        TEXT_PRIMARY
-    } else {
-        TEXT_SECONDARY
-    };
-    let c = rect.center();
-    let pts = if expanded {
-        vec![
-            Pos2::new(c.x - 4.5, c.y - 2.5),
-            Pos2::new(c.x + 4.5, c.y - 2.5),
-            Pos2::new(c.x, c.y + 3.5),
-        ]
-    } else {
-        vec![
-            Pos2::new(c.x - 2.5, c.y - 4.5),
-            Pos2::new(c.x + 3.5, c.y),
-            Pos2::new(c.x - 2.5, c.y + 4.5),
-        ]
-    };
-    ui.painter().add(Shape::convex_polygon(pts, col, Stroke::NONE));
-    resp.clicked()
+fn app_badges(group: &AppGroupView, snap: &UiSnapshot) -> Vec<Badge> {
+    let mut badges = Vec::new();
+    if group.is_focused {
+        badges.push(Badge::pill("ACTIVE", ACCENT_EMERALD, ACCENT_EMERALD_BG));
+    } else if group.is_hovered && snap.config.unfreeze_on_hover {
+        badges.push(Badge::pill("HOVER", ACCENT_CYAN, ACCENT_CYAN_BG));
+    }
+    if group.has_work {
+        badges.push(Badge::Pill {
+            text: "BUSY".into(),
+            fg: ACCENT_EMERALD,
+            bg: ACCENT_EMERALD_BG,
+            tip: Some("Active download, build, or background job — left untouched by FocusGate"),
+        });
+    }
+    if group.has_audio || group.audio_only_count > 0 {
+        badges.push(Badge::pill("PLAYING AUDIO", ACCENT_CYAN, ACCENT_CYAN_BG));
+        badges.push(Badge::AudioLevel(group.max_audio_peak));
+    }
+    if group.hook_attached_count > 0 {
+        let gpu_tag = if group.presents_blocked > 0 {
+            format!("GPU PAUSED ({})", format_count(group.presents_blocked))
+        } else {
+            "GPU READY".into()
+        };
+        badges.push(Badge::pill(gpu_tag, ACCENT_VIOLET, ACCENT_VIOLET_BG));
+    } else if group.cpu_capped_count > 0 {
+        badges.push(Badge::pill("CPU LIMITED", ACCENT_AMBER, ACCENT_AMBER_BG));
+    }
+    if group.frozen_count > 0 {
+        let txt = if group.processes.len() > 1 {
+            format!("{} PAUSED", group.frozen_count)
+        } else {
+            "PAUSED".into()
+        };
+        badges.push(Badge::pill(txt, ACCENT_VIOLET, ACCENT_VIOLET_BG));
+    }
+    if group.trimmed_count > 0 {
+        let txt = if group.processes.len() > 1 {
+            format!("{} SLIMMED", group.trimmed_count)
+        } else {
+            "SLIMMED".into()
+        };
+        badges.push(Badge::pill(txt, ACCENT_AMBER, ACCENT_AMBER_BG));
+    } else if group.throttled_count > 0 {
+        badges.push(Badge::pill("SLOWED", ACCENT_AMBER, ACCENT_AMBER_BG));
+    }
+    if group.has_clipboard {
+        badges.push(Badge::pill("CLIPBOARD", TEXT_SECONDARY, BG_INPUT));
+    }
+    badges
 }
 
-fn draw_brand_mark(ui: &mut egui::Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    let c = rect.center();
+/// Expanded per-process table, horizontally scrollable on narrow windows.
+fn render_process_table(ui: &mut Ui, group: &AppGroupView, mode: EnforceMode) {
+    egui::ScrollArea::horizontal()
+        .id_salt(format!("proc_scroll_{}", group.exe_key))
+        .show(ui, |ui| {
+            egui::Grid::new(format!("proc_grid_{}", group.exe_key))
+                .num_columns(7)
+                .spacing(Vec2::new(18.0, 0.0))
+                .min_row_height(28.0)
+                .striped(true)
+                .show(ui, |ui| {
+                    for hdr in ["PID", "TYPE", "STATUS", "GPU", "BEFORE", "NOW", "NOTES"] {
+                        eyebrow(ui, hdr);
+                    }
+                    ui.end_row();
+
+                    for p in &group.processes {
+                        let shown_state = if mode == EnforceMode::Observe {
+                            p.desired_state
+                        } else {
+                            p.state
+                        };
+                        let (st_fg, st_bg) = state_colors(shown_state);
+
+                        text(ui, &p.pid.to_string(), mono(FS_SMALL), TEXT_SECONDARY);
+                        text(ui, friendly_role_label(p.role), regular(FS_SMALL), TEXT_PRIMARY);
+                        pill(ui, friendly_state_label(shown_state), st_fg, st_bg);
+                        match p.gfx_mode {
+                            GfxGateMode::Passthrough => {
+                                text(ui, "-", mono(FS_SMALL), TEXT_MUTED);
+                            }
+                            GfxGateMode::NullifyOccluded | GfxGateMode::NullifyPaced => {
+                                pill(ui, "PAUSED", ACCENT_VIOLET, ACCENT_VIOLET_BG);
+                            }
+                        }
+                        text(ui, &format_mem(p.baseline_ws_bytes), mono(FS_SMALL), TEXT_MUTED);
+                        let now_col = if p.saved_bytes() > 2 * 1024 * 1024 {
+                            ACCENT_EMERALD
+                        } else {
+                            TEXT_PRIMARY
+                        };
+                        text(ui, &format_mem(p.working_set_bytes), mono(FS_SMALL), now_col);
+
+                        let mut detail = Vec::new();
+                        if p.audio_active {
+                            detail.push(format!("audio {:.0}%", p.audio_peak * 100.0));
+                        }
+                        if p.is_clipboard_owner {
+                            detail.push("clipboard".into());
+                        }
+                        if let Some(h) = p.hook {
+                            if h.attached {
+                                detail.push(format!(
+                                    "gpu hook: {} paused / {} vram",
+                                    h.presents_blocked, h.vram_trims
+                                ));
+                            }
+                            if h.cpu_capped {
+                                detail.push("cpu limited".into());
+                            }
+                            if h.cig_blocked {
+                                detail.push("sandboxed (OS limit)".into());
+                            }
+                        }
+                        text(ui, &detail.join(" · "), regular(FS_SMALL), TEXT_SECONDARY);
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+fn general_card(
+    ui: &mut Ui,
+    cfg: &mut PolicyConfig,
+    gfx_dll_available: bool,
+    start_win: &mut bool,
+    changed: &mut bool,
+    startup_changed: &mut bool,
+) {
+    settings_card(ui, |ui| {
+        eyebrow(ui, "GENERAL");
+        ui.spacing_mut().item_spacing.y = 4.0;
+        *startup_changed |= ui
+            .checkbox(start_win, "Start FocusGate automatically with Windows")
+            .changed();
+        *changed |= ui
+            .checkbox(
+                &mut cfg.unfreeze_on_hover,
+                "Wake apps immediately when your mouse hovers over them",
+            )
+            .changed();
+        *changed |= ui
+            .checkbox(
+                &mut cfg.manage_background_browser_tabs,
+                "Free RAM from idle Chrome / Edge / Brave tabs while browsing",
+            )
+            .changed();
+        *changed |= ui
+            .checkbox(
+                &mut cfg.respect_visible_windows,
+                "Keep visible side-by-side windows awake",
+            )
+            .changed();
+        *changed |= ui
+            .checkbox(
+                &mut cfg.enable_gfx_hook,
+                "Enable GPU Saver (pause hidden 3D/video rendering & free VRAM)",
+            )
+            .changed();
+        *changed |= ui
+            .checkbox(
+                &mut cfg.gfx_hook_allowlist_only,
+                "Only use GPU Saver on apps listed below",
+            )
+            .changed();
+
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(if gfx_dll_available {
+                "GPU Saver helper ready — detaches cleanly whenever turned off."
+            } else {
+                "focusgate_gfx_hook.dll not found next to focusgate-ui.exe."
+            })
+            .font(regular(FS_SMALL))
+            .color(if gfx_dll_available {
+                ACCENT_EMERALD
+            } else {
+                ACCENT_AMBER
+            }),
+        );
+    });
+}
+
+/// Timing sliders as an aligned label | slider form; stacks label above slider
+/// when the card is too narrow for both on one line.
+fn timings_card(ui: &mut Ui, cfg: &mut PolicyConfig) -> bool {
+    let mut changed = false;
+    settings_card(ui, |ui| {
+        eyebrow(ui, "TIMINGS");
+        let rows: [(&str, &mut u64, std::ops::RangeInclusive<u64>); 6] = [
+            (
+                "Wait before slowing down",
+                &mut cfg.throttle_delay_ms,
+                500..=30_000,
+            ),
+            (
+                "Wait before freeing RAM",
+                &mut cfg.trim_delay_ms,
+                1_000..=60_000,
+            ),
+            (
+                "Wait before pausing",
+                &mut cfg.freeze_delay_ms,
+                2_000..=120_000,
+            ),
+            (
+                "Wait before pausing idle tabs",
+                &mut cfg.bg_tab_freeze_delay_ms,
+                1_000..=60_000,
+            ),
+            (
+                "Audio grace period",
+                &mut cfg.audio_holdoff_ms,
+                500..=15_000,
+            ),
+            (
+                "Periodic RAM cleanup",
+                &mut cfg.retrim_interval_ms,
+                5_000..=120_000,
+            ),
+        ];
+
+        let label_col = rows
+            .iter()
+            .map(|(label, _, _)| text_width(ui, label, regular(FS_BODY)))
+            .fold(0.0, f32::max);
+        let col_gap = 16.0;
+        let spacing = ui.spacing().item_spacing.x;
+        let avail = ui.available_width();
+        let inline_rail = (avail - label_col - col_gap - SLIDER_VALUE_W - spacing).min(240.0);
+
+        if inline_rail >= 96.0 {
+            egui::Grid::new("timings_grid")
+                .num_columns(2)
+                .spacing(Vec2::new(col_gap, 2.0))
+                .min_row_height(30.0)
+                .show(ui, |ui| {
+                    for (label, ms, range) in rows {
+                        text(ui, label, regular(FS_BODY), TEXT_SECONDARY);
+                        changed |= ms_slider(ui, ms, range, inline_rail);
+                        ui.end_row();
+                    }
+                });
+        } else {
+            let rail = (avail - SLIDER_VALUE_W - spacing).max(60.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for (label, ms, range) in rows {
+                text(ui, label, regular(FS_BODY), TEXT_SECONDARY);
+                changed |= ms_slider(ui, ms, range, rail);
+            }
+        }
+    });
+    changed
+}
+
+fn ms_slider(ui: &mut Ui, ms: &mut u64, range: std::ops::RangeInclusive<u64>, rail: f32) -> bool {
+    let mut secs = *ms as f64 / 1000.0;
+    let min_s = *range.start() as f64 / 1000.0;
+    let max_s = *range.end() as f64 / 1000.0;
+    let changed = ui
+        .scope(|ui| {
+            ui.spacing_mut().slider_width = rail;
+            ui.add(
+                egui::Slider::new(&mut secs, min_s..=max_s)
+                    .suffix(" s")
+                    .fixed_decimals(1),
+            )
+            .changed()
+        })
+        .inner;
+    if changed {
+        *ms = (secs * 1000.0).round() as u64;
+    }
+    changed
+}
+
+fn state_counter(ui: &mut Ui, dot: Color32, label: &str, count: usize) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 3.5, dot);
+        baseline_pair(
+            ui,
+            (&count.to_string(), FS_STAT, TEXT_PRIMARY),
+            (label, FS_BODY, TEXT_SECONDARY),
+        );
+    });
+}
+
+fn brand_width(ui: &Ui, status: &str) -> f32 {
+    let title = text_width(ui, "FocusGate", semibold(FS_TITLE));
+    let status_w = STATUS_DOT_W + eyebrow_width(ui, status);
+    BRAND_MARK + 10.0 + title.max(status_w)
+}
+
+/// Logo mark with the product name stacked over the live mode status.
+fn brand(ui: &mut Ui, status_col: Color32, status: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(brand_width(ui, status), HEADER_ROW_H),
+        Sense::hover(),
+    );
+    let painter = ui.painter();
+    draw_brand_mark(
+        painter,
+        Pos2::new(rect.left() + BRAND_MARK * 0.5, rect.center().y),
+        BRAND_MARK,
+    );
+
+    let x = rect.left() + BRAND_MARK + 10.0;
+    let title = galley(ui, "FocusGate", semibold(FS_TITLE), TEXT_PRIMARY);
+    let status_g = eyebrow_galley(ui, status);
+    // Segoe's line boxes carry generous internal leading; overlap them slightly
+    // so the two lines read as one tight, optically centred block.
+    // The block is centred on its ink (title cap top to status baseline), and
+    // both galley tops are snapped so the pair keeps one pixel-exact spacing.
+    let overlap = 3.0;
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let (title_cap, _) = cap_band(ui, &semibold(FS_TITLE));
+    let (status_cap, status_base) = cap_band(ui, &semibold(FS_CAPTION));
+    let pitch = snap(title.size().y - overlap);
+    let top = snap(rect.center().y - (title_cap + pitch + status_base) * 0.5);
+    let status_top = top + pitch;
+    painter.galley(Pos2::new(x, top), title, TEXT_PRIMARY);
+    painter.circle_filled(
+        Pos2::new(x + 3.0, status_top + (status_cap + status_base) * 0.5),
+        3.0,
+        status_col,
+    );
+    painter.galley(Pos2::new(x + STATUS_DOT_W, status_top), status_g, TEXT_MUTED);
+}
+
+fn draw_brand_mark(painter: &Painter, c: Pos2, size: f32) {
     let r = size * 0.45;
-    p.circle_filled(c, r, BG_INPUT);
-    p.circle_stroke(c, r, Stroke::new(2.0, ACCENT_EMERALD));
-    p.circle_stroke(c, r * 0.62, Stroke::new(1.5, ACCENT_VIOLET));
-    p.circle_filled(c, r * 0.24, ACCENT_CYAN);
+    painter.circle_filled(c, r, BG_INPUT);
+    painter.circle_stroke(c, r, Stroke::new(2.0, ACCENT_EMERALD));
+    painter.circle_stroke(c, r * 0.62, Stroke::new(1.5, ACCENT_VIOLET));
+    painter.circle_filled(c, r * 0.24, ACCENT_CYAN);
 }
 
-fn draw_sparkline(ui: &mut egui::Ui, history: &[HistoryPoint], color: Color32) {
-    let desired = Vec2::new(ui.available_width().max(60.0), 28.0);
+fn draw_sparkline(ui: &mut Ui, history: &[HistoryPoint], color: Color32) {
+    let desired = Vec2::new(ui.available_width().max(60.0), 30.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
 
-    painter.rect_filled(rect, CornerRadius::same(5), BG_INPUT);
+    painter.rect_filled(rect, CornerRadius::same(6), BG_INPUT);
     if history.len() < 2 {
         return;
     }
@@ -1620,34 +1743,38 @@ fn draw_sparkline(ui: &mut egui::Ui, history: &[HistoryPoint], color: Color32) {
         .map(|h| h.saved_mb)
         .fold(10.0f32, f32::max);
 
-    let pad = 3.0;
-    let inner = rect.shrink(pad);
+    let inner = rect.shrink(4.0);
     let n = history.len();
-    let mut line_pts = Vec::with_capacity(n);
+    let line_pts: Vec<Pos2> = history
+        .iter()
+        .enumerate()
+        .map(|(i, pt)| {
+            let t = i as f32 / (n - 1) as f32;
+            let norm = (pt.saved_mb / max_val).clamp(0.0, 1.0);
+            Pos2::new(
+                inner.left() + t * inner.width(),
+                inner.bottom() - norm * inner.height(),
+            )
+        })
+        .collect();
 
-    for (i, pt) in history.iter().enumerate() {
-        let t = i as f32 / (n - 1) as f32;
-        let x = inner.left() + t * inner.width();
-        let norm = (pt.saved_mb / max_val).clamp(0.0, 1.0);
-        let y = inner.bottom() - norm * inner.height();
-        line_pts.push(Pos2::new(x, y));
+    // One seamless gradient mesh (no per-segment overlap seams).
+    let top_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 64);
+    let mut mesh = Mesh::default();
+    for p in &line_pts {
+        mesh.colored_vertex(*p, top_col);
+        mesh.colored_vertex(Pos2::new(p.x, inner.bottom()), Color32::TRANSPARENT);
     }
-
-    let fill_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36);
-    for w in line_pts.windows(2) {
-        let poly = vec![
-            w[0],
-            w[1],
-            Pos2::new(w[1].x, inner.bottom()),
-            Pos2::new(w[0].x, inner.bottom()),
-        ];
-        painter.add(Shape::convex_polygon(poly, fill_col, Stroke::NONE));
+    for i in 0..(n as u32 - 1) {
+        let a = 2 * i;
+        mesh.add_triangle(a, a + 1, a + 2);
+        mesh.add_triangle(a + 1, a + 3, a + 2);
     }
-
+    painter.add(Shape::mesh(mesh));
     painter.add(Shape::line(line_pts, Stroke::new(1.6, color)));
 }
 
-fn draw_state_distribution_bar(ui: &mut egui::Ui, s: &focusgate_core::engine::TickSummary) {
+fn draw_state_distribution_bar(ui: &mut Ui, s: &focusgate_core::engine::TickSummary) {
     let desired = Vec2::new(ui.available_width().max(60.0), 8.0);
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter();
@@ -1663,35 +1790,37 @@ fn draw_state_distribution_bar(ui: &mut egui::Ui, s: &focusgate_core::engine::Ti
         (s.audio_only_count as f32 / total, ACCENT_CYAN),
         (s.active_count as f32 / total, ACCENT_EMERALD),
     ];
+    let visible = segments.iter().filter(|(f, _)| *f > 0.0).count();
+    let gap = 2.0;
+    let usable = rect.width() - gap * visible.saturating_sub(1) as f32;
 
     let mut x = rect.left();
     for (frac, col) in segments {
-        let w = rect.width() * frac;
+        let w = usable * frac;
         if w >= 1.5 {
             let seg = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(w, rect.height()));
-            painter.rect_filled(seg, CornerRadius::same(3), col);
-            x += w;
+            painter.rect_filled(seg, CornerRadius::same(4), col);
+            x += w + gap;
         }
     }
 }
 
-fn draw_app_ram_bar(ui: &mut egui::Ui, current: u64, baseline: u64, max_app_ram: u64) {
-    let bar_w = 110.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
+fn draw_app_ram_bar(ui: &mut Ui, current: u64, baseline: u64, max_app_ram: u64) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(RAM_BAR_W, 6.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(3), BG_INPUT);
 
     let base_frac = (baseline as f32 / max_app_ram as f32).clamp(0.03, 1.0);
     let cur_frac = (current as f32 / max_app_ram as f32).clamp(0.0, base_frac);
 
-    let base_rect = Rect::from_min_size(rect.min, Vec2::new(bar_w * base_frac, rect.height()));
+    let base_rect = Rect::from_min_size(rect.min, Vec2::new(RAM_BAR_W * base_frac, rect.height()));
     p.rect_filled(
         base_rect,
         CornerRadius::same(3),
         Color32::from_rgba_unmultiplied(16, 185, 129, 45),
     );
 
-    let cur_rect = Rect::from_min_size(rect.min, Vec2::new(bar_w * cur_frac, rect.height()));
+    let cur_rect = Rect::from_min_size(rect.min, Vec2::new(RAM_BAR_W * cur_frac, rect.height()));
     let fill_col = if baseline > current + 8 * 1024 * 1024 {
         ACCENT_EMERALD
     } else {
@@ -1700,8 +1829,8 @@ fn draw_app_ram_bar(ui: &mut egui::Ui, current: u64, baseline: u64, max_app_ram:
     p.rect_filled(cur_rect, CornerRadius::same(3), fill_col);
 }
 
-fn draw_audio_vu_bar(ui: &mut egui::Ui, peak: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 6.0), Sense::hover());
+fn draw_audio_vu_bar(ui: &mut Ui, peak: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(VU_W, 6.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(3), BG_INPUT);
     let w = rect.width() * peak.clamp(0.08, 1.0);
@@ -1714,6 +1843,7 @@ fn friendly_role_label(role: ProcessRole) -> &'static str {
         ProcessRole::BrowserMain => "Main",
         ProcessRole::RendererActive => "Tab",
         ProcessRole::RendererBackground => "Idle Tab",
+        ProcessRole::Extension => "Extension",
         ProcessRole::GpuProcess => "GPU",
         ProcessRole::AudioService => "Audio",
         ProcessRole::NetworkService => "Network",
@@ -1738,35 +1868,6 @@ fn state_colors(state: ContainmentState) -> (Color32, Color32) {
         ContainmentState::AudioOnly => (ACCENT_CYAN, ACCENT_CYAN_BG),
         ContainmentState::Throttled | ContainmentState::Trimmed => (ACCENT_AMBER, ACCENT_AMBER_BG),
         ContainmentState::Frozen => (ACCENT_VIOLET, ACCENT_VIOLET_BG),
-    }
-}
-
-fn ms_slider(
-    ui: &mut egui::Ui,
-    label: &str,
-    ms: &mut u64,
-    range: std::ops::RangeInclusive<u64>,
-) -> bool {
-    let mut secs = *ms as f64 / 1000.0;
-    let min_s = *range.start() as f64 / 1000.0;
-    let max_s = *range.end() as f64 / 1000.0;
-    let resp = ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(label).size(11.5).color(TEXT_SECONDARY));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(
-                egui::Slider::new(&mut secs, min_s..=max_s)
-                    .suffix(" s")
-                    .fixed_decimals(1),
-            )
-            .changed()
-        })
-        .inner
-    });
-    if resp.inner {
-        *ms = (secs * 1000.0).round() as u64;
-        true
-    } else {
-        false
     }
 }
 
@@ -1809,12 +1910,17 @@ fn main() -> eframe::Result<()> {
     install_crash_guard();
     let (initial_cfg, config_path) = load_persistent_config(None);
 
+    // winit 0.30 opts the process into Per-Monitor-V2 DPI awareness before the
+    // window exists, and egui re-rasterises glyphs at the monitor's exact scale
+    // factor (pixel-snapped), so text stays sharp at 100/125/150% and when the
+    // window moves between monitors. Sizes below are logical points.
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FocusGate")
-            .with_inner_size([1160.0, 760.0])
-            .with_min_inner_size([720.0, 500.0])
+            .with_inner_size([1220.0, 800.0])
+            .with_min_inner_size([720.0, 520.0])
             .with_icon(build_app_icon()),
+        centered: true,
         ..Default::default()
     };
 

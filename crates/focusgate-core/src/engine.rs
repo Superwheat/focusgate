@@ -209,6 +209,7 @@ impl ContainmentEngine {
                 &mut trim_budget,
                 entry,
                 false,
+                None,
                 actuator,
             );
             entry.unfocused_since_ms = None;
@@ -350,9 +351,9 @@ impl ContainmentEngine {
         }
 
         let mut summary = TickSummary::default();
-        // Stagger EmptyWorkingSet calls across ticks (max 2 processes per 250ms tick)
-        // so trimming 10+ large apps never causes a multi-GB Modified Page List / SSD stall.
-        let mut trim_budget: usize = 2;
+        // Stagger EmptyWorkingSet calls across ticks (max 4 processes per 250ms tick)
+        // for fast multi-tab RAM reclaim without causing SSD / Modified Page List stalls.
+        let mut trim_budget: usize = 4;
 
         for (&pid, info) in &procs.by_pid {
             if !self.is_manageable(info, &windowed_roots, &tray_roots) {
@@ -379,6 +380,7 @@ impl ContainmentEngine {
                         &mut zero_budget,
                         &mut tracked,
                         false,
+                        None,
                         actuator,
                     );
                     if tracked.has_been_trimmed && tracked.baseline_ws_bytes > 0 {
@@ -418,9 +420,18 @@ impl ContainmentEngine {
             let root_audio_owned_by_main = audio_owned_by_main_roots.contains(&info.app_root_pid);
             let is_clipboard_owner = windows.clipboard_owner_pid == Some(pid);
 
-            let original_prio = if info.priority_class != 0
-                && info.priority_class != IDLE_PRIORITY_CLASS
-            {
+            let is_browser_renderer = is_multitab_browser_exe(&info.exe_name)
+                && matches!(
+                    info.role,
+                    ProcessRole::RendererActive
+                        | ProcessRole::RendererBackground
+                        | ProcessRole::Extension
+                );
+            // Never touch SetPriorityClass on multi-tab browser renderers (original_priority = 0)
+            // so Chromium's own per-tab IDLE vs NORMAL priority signal stays 100% untainted!
+            let original_prio = if is_browser_renderer {
+                0
+            } else if info.priority_class != 0 && info.priority_class != IDLE_PRIORITY_CLASS {
                 info.priority_class
             } else {
                 NORMAL_PRIORITY_CLASS
@@ -486,9 +497,9 @@ impl ContainmentEngine {
                 0.0
             };
 
-            // Maintain true browser-backgrounded status without letting FocusGate's own
-            // IDLE_PRIORITY_CLASS, Chrome's unfocused priority drop, OR an actively busy YouTube
-            // tab get misclassified as an idle background tab!
+            // Maintain true browser-backgrounded status using Chromium's untainted per-tab
+            // IDLE_PRIORITY_CLASS signal (since FocusGate never alters browser renderer priority!),
+            // while still protecting actively busy tabs (`cpu_ms_per_sec >= 10.0`).
             let was_browser_bg = entry.browser_backgrounded;
             let is_renderer = matches!(
                 info.role,
@@ -500,7 +511,7 @@ impl ContainmentEngine {
                 } else if cpu_ms_per_sec >= 10.0 {
                     // Actively rendering/decoding/interacting -> definitely NOT an idle background tab!
                     entry.browser_backgrounded = false;
-                } else if root_focused && !entry.throttled && !entry.suspended {
+                } else if root_focused {
                     entry.browser_backgrounded = info.role == ProcessRole::RendererBackground;
                 } else if info.priority_class != 0 && info.priority_class != IDLE_PRIORITY_CLASS {
                     entry.browser_backgrounded = false;
@@ -530,6 +541,7 @@ impl ContainmentEngine {
                 &self.config,
                 now_ms,
                 effective_role,
+                cpu_ms_per_sec,
                 entry,
                 root_focused,
                 root_hovered,
@@ -644,6 +656,29 @@ impl ContainmentEngine {
                         .unfocused_since_ms
                         .is_some_and(|s| now_ms.saturating_sub(s) >= self.config.trim_delay_ms);
 
+                // Clamp physical working set to 24 MB on:
+                // 1) Hidden background browser tabs while browser is focused (prevents 1.7 GB spike
+                //    when focusing an empty New Tab; instantly lifted the moment you click a tab!),
+                // 2) Hidden UI renderer & GPU of native-audio apps like Spotify while playing music
+                //    in the background (prevents song changes / Canvas from bloating RAM to 400 MB!).
+                const TRIMMED_WS_CAP_BYTES: u64 = 24 * 1024 * 1024;
+                let desired_ws_cap = if effective_state == ContainmentState::Trimmed
+                    && ((matches!(
+                        effective_role,
+                        ProcessRole::RendererBackground | ProcessRole::Extension
+                    ) && !pid_audio_active
+                        && !is_clipboard_owner)
+                        || (root_audio_owned_by_main
+                            && !pid_audio_active
+                            && matches!(
+                                effective_role,
+                                ProcessRole::RendererActive | ProcessRole::GpuProcess
+                            ))) {
+                    Some(TRIMMED_WS_CAP_BYTES)
+                } else {
+                    None
+                };
+
                 let heartbeat_pulse_ms = rule.as_ref().and_then(|r| r.heartbeat_pulse_ms);
                 apply_state_transition(
                     pid,
@@ -658,6 +693,7 @@ impl ContainmentEngine {
                     &mut trim_budget,
                     entry,
                     allow_audio_cold_trim,
+                    desired_ws_cap,
                     actuator,
                 );
             } else {
@@ -761,6 +797,7 @@ fn decide_process_target(
     config: &PolicyConfig,
     now_ms: u64,
     role: ProcessRole,
+    cpu_ms_per_sec: f64,
     entry: &mut TrackedProcess,
     root_focused: bool,
     root_hovered: bool,
@@ -789,13 +826,19 @@ fn decide_process_target(
         // That guarantees clicking or reloading ANY tab (including YouTube) NEVER triggers
         // Chrome's "Page Unresponsive" popup!
         if config.manage_background_browser_tabs
-            && role == ProcessRole::RendererBackground
+            && (role == ProcessRole::RendererBackground
+                || (role == ProcessRole::Extension && cpu_ms_per_sec < 8.0))
             && !pid_audio_active
             && !is_clipboard_owner
         {
             let since = *entry.unfocused_since_ms.get_or_insert(now_ms);
             let idle_ms = now_ms.saturating_sub(since);
-            let state = if idle_ms >= config.bg_tab_freeze_delay_ms
+            // If this background tab was already trimmed (e.g. while browser was unfocused),
+            // keep it Trimmed immediately on browser refocus instead of letting it fault
+            // hundreds of MB back in while you're looking at an empty New Tab!
+            let bg_trim_delay = config.bg_tab_freeze_delay_ms.min(2_000);
+            let state = if entry.has_been_trimmed
+                || idle_ms >= bg_trim_delay
                 || idle_ms >= config.trim_delay_ms
             {
                 ContainmentState::Trimmed
@@ -848,7 +891,7 @@ fn decide_process_target(
                 };
                 return (state, GfxGateMode::NullifyOccluded);
             }
-            ProcessRole::RendererBackground | ProcessRole::Utility => {
+            ProcessRole::RendererBackground | ProcessRole::Extension | ProcessRole::Utility => {
                 if pid_audio_active {
                     return (ContainmentState::AudioOnly, GfxGateMode::Passthrough);
                 }
@@ -874,7 +917,7 @@ fn decide_process_target(
     }
 
     let allow_freeze = rule.map(|r| r.allow_freeze).unwrap_or(true) && !is_clipboard_owner;
-    let freeze_delay = if role == ProcessRole::RendererBackground {
+    let freeze_delay = if matches!(role, ProcessRole::RendererBackground | ProcessRole::Extension) {
         config.bg_tab_freeze_delay_ms
     } else {
         rule.and_then(|r| r.freeze_delay_ms)
@@ -896,6 +939,7 @@ fn decide_process_target(
         | ProcessRole::NetworkService => false,
         ProcessRole::RendererBackground
         | ProcessRole::RendererActive
+        | ProcessRole::Extension
         | ProcessRole::Utility => true,
     };
 
@@ -949,14 +993,19 @@ fn apply_state_transition<A: ProcessActuator>(
     trim_budget: &mut usize,
     entry: &mut TrackedProcess,
     allow_audio_cold_trim: bool,
+    desired_ws_cap: Option<u64>,
     actuator: &mut A,
 ) {
     const RETRIM_GROWTH_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+    const AUDIO_RETRIM_INTERVAL_MS: u64 = 20_000;
+    const AUDIO_RETRIM_GROWTH_BYTES: u64 = 24 * 1024 * 1024;
     const RETRIM_MAX_CPU_MS_PER_SEC: f64 = 80.0;
     const HEARTBEAT_MIN_PULSE_MS: u64 = 250;
     const HEARTBEAT_MAX_PULSE_MS: u64 = 500;
     const HEARTBEAT_QUIET_CPU_MS_PER_SEC: f64 = 20.0;
     const HEARTBEAT_WS_CAP_BYTES: u64 = 24 * 1024 * 1024;
+
+    let throttle_prio = (entry.original_priority != 0).then_some(entry.original_priority);
 
     // 1. Always update graphics gate first (so wake event is signaled immediately on focus!).
     let request_vram_trim = target_gfx != GfxGateMode::Passthrough
@@ -966,9 +1015,9 @@ fn apply_state_transition<A: ProcessActuator>(
         entry.gfx_mode = target_gfx;
     }
 
-    // 2. Restore working-set cap, parked visual threads, and suspension immediately when leaving Frozen.
+    // 2. Restore parked visual threads & suspension immediately when leaving Frozen, and sync WS cap.
     if target != ContainmentState::Frozen {
-        if entry.ws_capped {
+        if entry.ws_capped && desired_ws_cap.is_none() {
             let _ = actuator.set_working_set_cap(pid, None);
             entry.ws_capped = false;
         }
@@ -998,7 +1047,7 @@ fn apply_state_transition<A: ProcessActuator>(
     match target {
         ContainmentState::Active => {
             if entry.throttled {
-                let _ = actuator.set_throttled(pid, false, Some(entry.original_priority));
+                let _ = actuator.set_throttled(pid, false, throttle_prio);
                 entry.throttled = false;
             }
             entry.frozen_since_ms = 0;
@@ -1007,19 +1056,20 @@ fn apply_state_transition<A: ProcessActuator>(
         }
         ContainmentState::AudioOnly => {
             if entry.throttled {
-                let _ = actuator.set_throttled(pid, false, Some(entry.original_priority));
+                let _ = actuator.set_throttled(pid, false, throttle_prio);
                 entry.throttled = false;
             }
             entry.frozen_since_ms = 0;
             entry.pulse_started_ms = 0;
+            let audio_interval = retrim_interval_ms.min(AUDIO_RETRIM_INTERVAL_MS);
             let grew = current_ws_bytes
                 >= entry
                     .post_trim_ws_bytes
-                    .saturating_add(RETRIM_GROWTH_THRESHOLD_BYTES);
+                    .saturating_add(AUDIO_RETRIM_GROWTH_BYTES);
             if (target_gfx != GfxGateMode::Passthrough || allow_audio_cold_trim)
                 && *trim_budget > 0
                 && (entry.last_trim_ms == 0
-                    || (now_ms.saturating_sub(entry.last_trim_ms) >= retrim_interval_ms
+                    || (now_ms.saturating_sub(entry.last_trim_ms) >= audio_interval
                         && grew
                         && cpu_ms_per_sec < RETRIM_MAX_CPU_MS_PER_SEC))
             {
@@ -1029,12 +1079,14 @@ fn apply_state_transition<A: ProcessActuator>(
                     *trim_budget -= 1;
                 }
                 entry.last_trim_ms = now_ms;
+            } else if current_ws_bytes < entry.post_trim_ws_bytes || entry.post_trim_ws_bytes == 0 {
+                entry.post_trim_ws_bytes = current_ws_bytes;
             }
             entry.state = ContainmentState::AudioOnly;
         }
         ContainmentState::Throttled => {
             if !entry.throttled {
-                if actuator.set_throttled(pid, true, Some(entry.original_priority)) {
+                if actuator.set_throttled(pid, true, throttle_prio) {
                     entry.throttled = true;
                 }
             }
@@ -1042,8 +1094,13 @@ fn apply_state_transition<A: ProcessActuator>(
         }
         ContainmentState::Trimmed => {
             if !entry.throttled {
-                if actuator.set_throttled(pid, true, Some(entry.original_priority)) {
+                if actuator.set_throttled(pid, true, throttle_prio) {
                     entry.throttled = true;
+                }
+            }
+            if let Some(cap_bytes) = desired_ws_cap {
+                if !entry.ws_capped && actuator.set_working_set_cap(pid, Some(cap_bytes)) {
+                    entry.ws_capped = true;
                 }
             }
             let first_trim = entry.state != ContainmentState::Trimmed;
@@ -1075,7 +1132,7 @@ fn apply_state_transition<A: ProcessActuator>(
         }
         ContainmentState::Frozen => {
             if !entry.throttled {
-                if actuator.set_throttled(pid, true, Some(entry.original_priority)) {
+                if actuator.set_throttled(pid, true, throttle_prio) {
                     entry.throttled = true;
                 }
             }

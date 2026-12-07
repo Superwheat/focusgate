@@ -299,11 +299,7 @@ pub fn recover_from_ledger() -> Result<usize> {
             let _ = resume_pid_raw(entry.pid);
         }
         if entry.throttled {
-            let prio = if entry.original_priority != 0 {
-                entry.original_priority
-            } else {
-                NORMAL_PRIORITY_CLASS
-            };
+            let prio = (entry.original_priority != 0).then_some(entry.original_priority);
             let _ = apply_throttle_raw(entry.pid, false, prio);
         }
         restored += 1;
@@ -505,18 +501,16 @@ impl WindowsActuator {
 
 impl ProcessActuator for WindowsActuator {
     fn set_throttled(&mut self, pid: u32, throttled: bool, original_priority: Option<u32>) -> bool {
-        let orig = original_priority
-            .filter(|&p| p != 0)
-            .or_else(|| self.tracked_state.get(&pid).map(|e| e.original_priority))
-            .filter(|&p| p != 0)
-            .unwrap_or_else(|| query_priority_raw(pid).unwrap_or(NORMAL_PRIORITY_CLASS));
-
-        let ok = apply_throttle_raw(pid, throttled, orig);
+        // When `original_priority` is `None` (multi-tab browser renderers), preserve the browser's
+        // own process priority class (`IDLE_PRIORITY_CLASS` vs `NORMAL_PRIORITY_CLASS`) so Chrome's
+        // native active-vs-background tab signal is never clobbered!
+        let touch_prio = original_priority.filter(|&p| p != 0);
+        let ok = apply_throttle_raw(pid, throttled, touch_prio);
         if ok {
             if throttled {
                 let entry = self.tracked_state.entry(pid).or_insert(RecoveryEntry {
                     pid,
-                    original_priority: orig,
+                    original_priority: touch_prio.unwrap_or(0),
                     ..Default::default()
                 });
                 entry.throttled = true;
@@ -826,11 +820,7 @@ impl ProcessActuator for WindowsActuator {
                 let _ = resume_pid_raw(entry.pid);
             }
             if entry.throttled {
-                let prio = if entry.original_priority != 0 {
-                    entry.original_priority
-                } else {
-                    NORMAL_PRIORITY_CLASS
-                };
+                let prio = (entry.original_priority != 0).then_some(entry.original_priority);
                 let _ = apply_throttle_raw(entry.pid, false, prio);
             }
         }
@@ -861,7 +851,7 @@ fn query_priority_raw(pid: u32) -> Option<u32> {
     }
 }
 
-fn apply_throttle_raw(pid: u32, enable: bool, restore_priority: u32) -> bool {
+fn apply_throttle_raw(pid: u32, enable: bool, restore_priority: Option<u32>) -> bool {
     unsafe {
         let h = OpenProcess(
             PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -884,22 +874,24 @@ fn apply_throttle_raw(pid: u32, enable: bool, restore_priority: u32) -> bool {
                 0
             },
         };
-        let _ = SetProcessInformation(
+        let power_ok = SetProcessInformation(
             h,
             PROCESS_POWER_THROTTLING_CLASS,
             &power as *const _ as *const c_void,
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        );
+        ) != 0;
 
-        // 2. CPU Priority Class.
-        let target_prio = if enable {
-            IDLE_PRIORITY_CLASS
-        } else if restore_priority != 0 {
-            restore_priority
+        // 2. CPU Priority Class (skipped when `restore_priority` is None to preserve browser tab priority).
+        let prio_ok = if let Some(restore_prio) = restore_priority {
+            let target_prio = if enable {
+                IDLE_PRIORITY_CLASS
+            } else {
+                restore_prio
+            };
+            SetPriorityClass(h, target_prio) != 0
         } else {
-            NORMAL_PRIORITY_CLASS
+            true
         };
-        let prio_ok = SetPriorityClass(h, target_prio) != 0;
 
         // 3. Memory Priority (makes OS prefer trimming/compressing this process's pages first).
         let mem_prio = MEMORY_PRIORITY_INFORMATION {
@@ -909,12 +901,12 @@ fn apply_throttle_raw(pid: u32, enable: bool, restore_priority: u32) -> bool {
                 MEMORY_PRIORITY_NORMAL
             },
         };
-        let _ = SetProcessInformation(
+        let mem_ok = SetProcessInformation(
             h,
             PROCESS_MEMORY_PRIORITY_CLASS,
             &mem_prio as *const _ as *const c_void,
             std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
-        );
+        ) != 0;
 
         // 4. I/O Priority.
         if let Some(nt_set) = nt_set_info_fn() {
@@ -932,7 +924,11 @@ fn apply_throttle_raw(pid: u32, enable: bool, restore_priority: u32) -> bool {
         }
 
         CloseHandle(h);
-        prio_ok
+        if restore_priority.is_some() {
+            prio_ok
+        } else {
+            power_ok || mem_ok
+        }
     }
 }
 

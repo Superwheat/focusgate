@@ -95,18 +95,19 @@ pub fn classify_process_role(
         || lower_cmd.contains("-contentproc")
         || lower_cmd.contains("--type=tab")
     {
-        // Never treat browser extension or instant/New-Tab processes as silent background tabs
-        // while the browser is focused, so Chrome never pops up "Page Unresponsive".
-        let is_extension_or_instant =
-            lower_cmd.contains("--extension-process") || lower_cmd.contains("--instant-process");
+        if lower_cmd.contains("--extension-process") {
+            return (ProcessRole::Extension, is_idle_prio);
+        }
+        // Keep instant/New-Tab processes as active renderers while focused.
+        let is_instant = lower_cmd.contains("--instant-process");
         // Chromium sets background silent renderers to IDLE_PRIORITY_CLASS while keeping
         // the visible active tab and audible/WebRTC tabs at NORMAL_PRIORITY_CLASS.
-        let role = if is_idle_prio && !is_extension_or_instant {
+        let role = if is_idle_prio && !is_instant {
             ProcessRole::RendererBackground
         } else {
             ProcessRole::RendererActive
         };
-        return (role, is_idle_prio && !is_extension_or_instant);
+        return (role, is_idle_prio && !is_instant);
     }
     if lower_cmd.contains("audio.mojom.audioservice")
         || lower_cmd.contains("audiodevice")

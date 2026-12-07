@@ -242,9 +242,28 @@ fn apply_worker_command(
                 .iter_mut()
                 .find(|r| r.exe.eq_ignore_ascii_case(&rule.exe))
             {
+                let was_exempt = existing.exempt;
+                let now_exempt = rule.exempt;
+                let exe = rule.exe.clone();
                 *existing = rule;
+                if !was_exempt && now_exempt {
+                    set_banner(
+                        banner,
+                        format!("Ignored {exe} — find it under Ignored anytime to restore."),
+                    );
+                } else if was_exempt && !now_exempt {
+                    set_banner(banner, format!("Restored {exe} to active management."));
+                }
             } else {
+                let now_exempt = rule.exempt;
+                let exe = rule.exe.clone();
                 engine.config.app_rules.push(rule);
+                if now_exempt {
+                    set_banner(
+                        banner,
+                        format!("Ignored {exe} — find it under Ignored anytime to restore."),
+                    );
+                }
             }
             let _ = save_persistent_config(config_path, &engine.config);
         }

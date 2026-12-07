@@ -89,6 +89,8 @@ pub enum ProcessRole {
     RendererActive,
     /// Browser/Electron renderer process marked background by the browser itself.
     RendererBackground,
+    /// Browser extension background/service-worker process (--extension-process).
+    Extension,
     /// Browser/Electron GPU compositor & decode process (--type=gpu-process).
     GpuProcess,
     /// Dedicated audio utility process (--utility-sub-type=audio.mojom.AudioService).
@@ -107,6 +109,7 @@ impl ProcessRole {
             Self::BrowserMain => "BROWSER",
             Self::RendererActive => "TAB-ACT",
             Self::RendererBackground => "TAB-BG",
+            Self::Extension => "EXT",
             Self::GpuProcess => "GPU",
             Self::AudioService => "AUDIO",
             Self::NetworkService => "NET",
