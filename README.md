@@ -27,7 +27,7 @@ Measured live on Windows 11 — no synthetic benchmarks.
 
 ## Stays Connected Without RAM Spikes
 
-Normally, pausing apps like Discord or Spotify disconnects them (triggering the *"Did you know..."* reload screen), while waking them up dumps hundreds of MB back into RAM.
+Normally, pausing live-connected apps like Discord, Slack, or Spotify drops their session and forces a full loading screen on return — while waking them up dumps hundreds of MB back into RAM.
 
 FocusGate keeps visual/media threads asleep and clamps physical RAM under a **24 MB ceiling** during a brief **250 ms** keep-alive pulse — so apps stay connected while holding **~99% less memory**.
 
@@ -44,7 +44,7 @@ FocusGate keeps visual/media threads asleep and clamps physical RAM under a **24
 | **Music, YouTube & Voice Calls** | Detects live audio (Spotify, YouTube, Discord voice) and keeps playback smooth while still slimming background bloat. |
 | **Downloads, Builds & Coding Agents** | Automatically leaves compilers, IDEs, AI coding tools, renders, and active disk writes (`>= 1 MB/s`) untouched. |
 | **Instant Wake** | Hovering over or clicking any paused window wakes it immediately — no frozen frames, no "Not Responding" popups. |
-| **System-Tray Bloat** | Reclaims hundreds of MB from idle tray apps (like ShareX) without slowing down global hotkeys. |
+| **System-Tray Bloat** | Reclaims hundreds of MB from idle tray utilities without slowing down global hotkeys. |
 | **Crash-Safe** | Tracks every modified app on disk and restores everything cleanly on exit, `Wake All`, or restart. |
 
 ---
