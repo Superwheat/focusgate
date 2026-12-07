@@ -11,7 +11,7 @@
 
 <br/>
 
-<img src="docs/assets/focusgate-ui.png" alt="FocusGate live desktop app" width="100%" />
+<img src="docs/assets/focusgate-ui.png?v=2" alt="FocusGate live desktop app" width="100%" />
 
 </div>
 
