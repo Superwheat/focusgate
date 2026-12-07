@@ -52,7 +52,7 @@ FocusGate keeps visual/media threads asleep and clamps physical RAM under a **24
 ## Quick Start
 
 **Option 1 — Download (No setup, no admin needed):**
-1. Download **`FocusGate-v0.1.0-win64.zip`** from [Releases](https://github.com/Superwheat/focusgate/releases/latest).
+1. Download the latest **`FocusGate-*-win64.zip`** from [Releases](https://github.com/Superwheat/focusgate/releases/latest).
 2. Extract and run **`focusgate-ui.exe`**.
 
 **Option 2 — Build from source** (requires [Rust](https://rustup.rs/) on Windows 10/11 x64):

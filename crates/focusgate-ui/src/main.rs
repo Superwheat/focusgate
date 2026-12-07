@@ -529,7 +529,7 @@ impl FocusGateApp {
         };
 
         // Responsive 4-column strip on wide windows, clean 2x2 grid on narrower/high-DPI viewports.
-        if ui.available_width() >= 900.0 {
+        if ui.available_width() >= 980.0 {
             ui.columns(4, |cols| {
                 render_card_ram(&mut cols[0]);
                 render_card_ws(&mut cols[1]);
@@ -839,7 +839,9 @@ impl FocusGateApp {
                         pill(ui, "HOVER", ACCENT_CYAN, ACCENT_CYAN_BG);
                     }
                     if group.has_work {
-                        pill(ui, "BUSY", ACCENT_EMERALD, ACCENT_EMERALD_BG);
+                        pill(ui, "BUSY", ACCENT_EMERALD, ACCENT_EMERALD_BG).on_hover_text(
+                            "Active download, build, or background job — left untouched by FocusGate",
+                        );
                     }
                     if group.has_audio || group.audio_only_count > 0 {
                         pill(ui, "PLAYING AUDIO", ACCENT_CYAN, ACCENT_CYAN_BG);
@@ -1514,7 +1516,7 @@ fn responsive_metric_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui
         });
 }
 
-fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
     Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, fg.linear_multiply(0.35)))
@@ -1522,7 +1524,8 @@ fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         .inner_margin(Margin::symmetric(5, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(9.5).strong().color(fg));
-        });
+        })
+        .response
 }
 
 fn mini_toggle_chip(

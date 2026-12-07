@@ -1109,7 +1109,7 @@ fn discord_cryogenic_heartbeat_pulse_uses_hard_ws_cap_visual_parking_and_adaptiv
 }
 
 #[test]
-fn browser_gpu_mojo_ipc_reads_do_not_trigger_work_active_but_real_downloads_do() {
+fn browser_mojo_ipc_writes_never_trigger_busy_but_real_downloads_do() {
     let cfg = PolicyConfig::default();
     let mut engine = ContainmentEngine::new(cfg, EnforceMode::Full, HashSet::new());
     let mut act = RecordingActuator::default();
@@ -1117,15 +1117,19 @@ fn browser_gpu_mojo_ipc_reads_do_not_trigger_work_active_but_real_downloads_do()
     let mut procs = ProcessSnapshot::default();
     procs.by_pid.insert(
         13928,
-        make_proc(13928, 13928, "chrome.exe", ProcessRole::BrowserMain, 300, NORMAL_PRIORITY_CLASS),
+        make_proc(13928, 13928, "opera.exe", ProcessRole::BrowserMain, 300, NORMAL_PRIORITY_CLASS),
+    );
+    procs.by_pid.insert(
+        10372,
+        make_proc(10372, 13928, "opera.exe", ProcessRole::NetworkService, 120, NORMAL_PRIORITY_CLASS),
     );
     procs.by_pid.insert(
         22188,
-        make_proc(22188, 13928, "chrome.exe", ProcessRole::GpuProcess, 250, NORMAL_PRIORITY_CLASS),
+        make_proc(22188, 13928, "opera.exe", ProcessRole::GpuProcess, 250, NORMAL_PRIORITY_CLASS),
     );
     procs.by_pid.insert(
         18416,
-        make_proc(18416, 13928, "chrome.exe", ProcessRole::RendererActive, 500, NORMAL_PRIORITY_CLASS),
+        make_proc(18416, 13928, "opera.exe", ProcessRole::RendererActive, 500, NORMAL_PRIORITY_CLASS),
     );
     procs.by_pid.insert(
         9999,
@@ -1140,22 +1144,31 @@ fn browser_gpu_mojo_ipc_reads_do_not_trigger_work_active_but_real_downloads_do()
 
     engine.step(1_000, &win, &procs, &audio, &mut act);
 
-    // Chrome GPU reads 5 MB/s over Mojo IPC + renderer writes 4 MB/s Mojo Canvas frames — NOT a file download!
+    // Normal multi-tab Opera/Chrome browsing: heavy Mojo IPC / HTTP cache writes across
+    // BrowserMain, NetworkService, GpuProcess, and Renderers must NEVER pin Opera on BUSY!
+    procs.by_pid.get_mut(&13928).unwrap().io_write_bytes += 50 * 1024 * 1024;
+    procs.by_pid.get_mut(&10372).unwrap().io_write_bytes += 50 * 1024 * 1024;
     procs.by_pid.get_mut(&22188).unwrap().io_read_bytes += 50 * 1024 * 1024;
-    procs.by_pid.get_mut(&18416).unwrap().io_read_bytes += 30 * 1024 * 1024;
     procs.by_pid.get_mut(&18416).unwrap().io_write_bytes += 40 * 1024 * 1024;
     let s1 = engine.step(11_000, &win, &procs, &audio, &mut act);
     assert!(
         !s1.processes.iter().find(|p| p.pid == 13928).unwrap().is_work_active,
-        "GPU/renderer Mojo IPC traffic must never mark Chrome as ACTIVE JOB"
+        "Mojo IPC & cache traffic across Opera/Chrome must never trigger BUSY"
     );
     assert_eq!(act.cpu_capped.get(&22188).copied(), Some(true));
 
-    // Now Chrome BrowserMain writes 20 MB in 2s (10 MB/s real file download!) -> MUST protect!
-    procs.by_pid.get_mut(&13928).unwrap().io_write_bytes += 20 * 1024 * 1024;
+    // When a real `.opdownload`/`.crdownload`/`.part` file is actively being written -> MUST protect!
+    procs.active_browser_download = true;
     let s2 = engine.step(13_000, &win, &procs, &audio, &mut act);
     assert!(s2.processes.iter().find(|p| p.pid == 13928).unwrap().is_work_active);
     assert_eq!(act.cpu_capped.get(&22188).copied(), Some(false));
+
+    // Once the download finishes, normal containment resumes cleanly.
+    procs.active_browser_download = false;
+    engine.step(15_000, &win, &procs, &audio, &mut act);
+    let s3 = engine.step(26_000, &win, &procs, &audio, &mut act);
+    assert!(!s3.processes.iter().find(|p| p.pid == 13928).unwrap().is_work_active);
+    assert_eq!(act.cpu_capped.get(&22188).copied(), Some(true));
 }
 
 #[test]

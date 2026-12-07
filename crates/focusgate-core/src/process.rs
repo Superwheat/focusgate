@@ -1,4 +1,6 @@
-use focusgate_shared::{is_known_multiprocess_app, is_protected_work_exe, ProcessRole};
+use focusgate_shared::{
+    is_known_multiprocess_app, is_multitab_browser_exe, is_protected_work_exe, ProcessRole,
+};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
@@ -40,6 +42,9 @@ pub struct ProcessSnapshot {
     pub groups: HashMap<u32, Vec<u32>>,
     /// App root PIDs that currently have an active compiler/agent/build/transfer/render descendant.
     pub work_active_roots: HashSet<u32>,
+    /// True when the user's Downloads folder has a live `.crdownload`/`.opdownload`/`.part` file
+    /// modified in the last few seconds (genuine browser download, zero Mojo IPC false positives).
+    pub active_browser_download: bool,
 }
 
 #[repr(C)]
@@ -136,6 +141,8 @@ pub fn classify_process_role(
 #[derive(Default)]
 pub struct ProcessInspector {
     cmdline_cache: HashMap<(u32, u64), String>,
+    last_download_scan: Option<std::time::Instant>,
+    cached_browser_download: bool,
 }
 
 impl ProcessInspector {
@@ -230,13 +237,18 @@ impl ProcessInspector {
         }
 
         // Propagate active work protection upward from any running compiler, agent, build tool,
-        // transfer tool, or renderer to all ancestor app groups!
+        // transfer tool, or renderer to ancestor terminals/IDEs — but NEVER into a multi-tab
+        // browser (e.g. an idle node.exe/python.exe extension native messaging host under Opera/Chrome
+        // stays exempt itself without pinning all 30 browser tabs as BUSY!).
         let mut work_active_roots: HashSet<u32> = HashSet::new();
         for (&pid, info) in &by_pid {
             if is_protected_work_exe(&info.exe_name) {
                 let mut cur = pid;
                 for _ in 0..10 {
                     if let Some(node) = by_pid.get(&cur) {
+                        if is_multitab_browser_exe(&node.exe_name) {
+                            break;
+                        }
                         work_active_roots.insert(node.app_root_pid);
                         if node.parent_pid == 0 || node.parent_pid == cur {
                             break;
@@ -249,11 +261,26 @@ impl ProcessInspector {
             }
         }
 
+        let active_browser_download = self.poll_active_browser_download();
+
         ProcessSnapshot {
             by_pid,
             groups,
             work_active_roots,
+            active_browser_download,
         }
+    }
+
+    fn poll_active_browser_download(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_download_scan {
+            if now.duration_since(last) < std::time::Duration::from_millis(1_500) {
+                return self.cached_browser_download;
+            }
+        }
+        self.last_download_scan = Some(now);
+        self.cached_browser_download = has_recent_browser_download_file();
+        self.cached_browser_download
     }
 
     fn query_process_details(
@@ -392,4 +419,39 @@ unsafe fn query_command_line(handle: HANDLE) -> Option<String> {
     }
     let slice = std::slice::from_raw_parts(ustr.buffer, (ustr.length / 2) as usize);
     Some(String::from_utf16_lossy(slice))
+}
+
+/// Checks whether the user's Downloads folder has an actively-written Chromium/Opera/Firefox
+/// partial download file (`.crdownload`, `.opdownload`, `.part`) modified within the last 8s.
+fn has_recent_browser_download_file() -> bool {
+    let Some(profile) = std::env::var_os("USERPROFILE") else {
+        return false;
+    };
+    let downloads = std::path::PathBuf::from(profile).join("Downloads");
+    let Ok(entries) = std::fs::read_dir(downloads) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !(ext.eq_ignore_ascii_case("crdownload")
+            || ext.eq_ignore_ascii_case("opdownload")
+            || ext.eq_ignore_ascii_case("part"))
+        {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(age) = now.duration_since(modified) {
+                    if age <= std::time::Duration::from_secs(8) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }

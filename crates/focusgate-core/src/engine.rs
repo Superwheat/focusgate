@@ -297,35 +297,24 @@ impl ContainmentEngine {
             }
         }
 
-        // Detect sustained Disk/File I/O jobs (downloads, exports, game installs, archives)
-        // across all live processes and combine with descendant work-tree protection.
-        // Never count GpuProcess or AudioService (their Mojo IPC / audio buffer reads are NOT file jobs),
-        // and on multi-process browsers/Electron count write bytes only so Mojo IPC reads never
-        // falsely disable containment on Chrome, Discord, or Spotify!
+        // Detect sustained Disk/File I/O jobs (game installs, archives, exports, file copies)
+        // on native desktop apps, plus genuine browser downloads (`.crdownload`/`.opdownload`/`.part`).
+        // Never use GetProcessIoCounters() on multi-process browsers/Electron because Windows sums
+        // Chromium Mojo Named-Pipe IPC and HTTP cache traffic into Read/WriteTransferCount, which
+        // would falsely pin Opera/Chrome/Discord on BUSY during ordinary web browsing!
         self.io_samples
             .retain(|pid, _| procs.by_pid.contains_key(pid));
         let io_threshold = self.config.io_work_threshold_bytes_per_sec;
         for (&pid, info) in &procs.by_pid {
-            if matches!(
-                info.role,
-                ProcessRole::GpuProcess | ProcessRole::AudioService
-            ) {
+            if is_known_multiprocess_app(&info.exe_name)
+                || matches!(
+                    info.role,
+                    ProcessRole::GpuProcess | ProcessRole::AudioService
+                )
+            {
                 continue;
             }
-            let io_metric = if is_known_multiprocess_app(&info.exe_name) {
-                // Sandboxed browser/Electron renderers cannot write downloads to disk — their
-                // WriteTransferCount is Mojo IPC pipe traffic (e.g., Canvas/WebGL/DOM frames).
-                // Real browser downloads write to disk in BrowserMain / NetworkService only!
-                if !matches!(
-                    info.role,
-                    ProcessRole::BrowserMain | ProcessRole::NetworkService
-                ) {
-                    continue;
-                }
-                info.io_write_bytes
-            } else {
-                info.io_read_bytes.saturating_add(info.io_write_bytes)
-            };
+            let io_metric = info.io_read_bytes.saturating_add(info.io_write_bytes);
             if let Some(&(prev_io, prev_ms)) = self.io_samples.get(&pid) {
                 let dt = now_ms.saturating_sub(prev_ms);
                 if dt >= 100 {
@@ -346,6 +335,13 @@ impl ContainmentEngine {
         let mut work_roots: HashSet<u32> = procs.work_active_roots.clone();
         for &root in self.io_work_until_ms.keys() {
             work_roots.insert(root);
+        }
+        if procs.active_browser_download {
+            for info in procs.by_pid.values() {
+                if is_multitab_browser_exe(&info.exe_name) {
+                    work_roots.insert(info.app_root_pid);
+                }
+            }
         }
 
         let mut summary = TickSummary::default();
