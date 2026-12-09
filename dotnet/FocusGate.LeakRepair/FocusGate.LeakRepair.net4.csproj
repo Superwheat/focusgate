@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <FrameworkPathOverride>C:\Windows\Microsoft.NET\Framework64\v4.0.30319</FrameworkPathOverride>
+    <AssemblyName>FocusGate.LeakRepair.net4</AssemblyName>
+    <RootNamespace>FocusGate.LeakRepair</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <DebugType>none</DebugType>
+    <Optimize>true</Optimize>
+    <LangVersion>latest</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="EntryPoints.cs" />
+    <Compile Include="FastTypeAccessor.cs" />
+    <Compile Include="FrameworkAdapters.cs" />
+    <Compile Include="GraphRepairEngine.cs" />
+    <Compile Include="RefEquality.cs" />
+    <Compile Include="SharedControl.cs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,10 @@
+[package]
+name = "fgt-host"
+description = "Test-only stand-in for the host of a Node native addon (see fgt-addon). Never shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]

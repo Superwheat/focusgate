@@ -5,34 +5,28 @@ use eframe::egui::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-// ── Obsidian palette ───────────────────────────────────────────────────────
-pub const BG_CANVAS: Color32 = Color32::from_rgb(11, 14, 20); // #0B0E14
-pub const BG_SURFACE: Color32 = Color32::from_rgb(19, 24, 34); // #131822
-pub const BG_SURFACE_ELEVATED: Color32 = Color32::from_rgb(26, 33, 47);
-pub const BG_INPUT: Color32 = Color32::from_rgb(14, 18, 26);
-pub const BG_HOVER: Color32 = Color32::from_rgb(33, 42, 59);
-pub const BG_PRESSED: Color32 = Color32::from_rgb(42, 54, 76);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(36, 46, 64);
-pub const BORDER_STRONG: Color32 = Color32::from_rgb(58, 73, 99);
+// ── Palette ────────────────────────────────────────────────────────────────
+// Neutral greys carry the whole interface. One accent marks what FocusGate saved and what is
+// switched on; one warning colour is kept for things that are actually wrong.
+pub const BG_CANVAS: Color32 = Color32::from_rgb(13, 14, 16);
+pub const BG_SURFACE: Color32 = Color32::from_rgb(21, 22, 25);
+pub const BG_SURFACE_ELEVATED: Color32 = Color32::from_rgb(30, 31, 35);
+pub const BG_INPUT: Color32 = Color32::from_rgb(16, 17, 20);
+pub const BG_HOVER: Color32 = Color32::from_rgb(38, 40, 45);
+pub const BG_PRESSED: Color32 = Color32::from_rgb(48, 50, 56);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 40, 46);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(66, 69, 77);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(160, 174, 194);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(116, 131, 153);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 237, 240);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(164, 168, 176);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(112, 116, 125);
 
-pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
-pub const ACCENT_EMERALD_BG: Color32 = Color32::from_rgb(10, 48, 38);
-
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-pub const ACCENT_CYAN_BG: Color32 = Color32::from_rgb(12, 47, 68);
-
-pub const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
-pub const ACCENT_AMBER_BG: Color32 = Color32::from_rgb(58, 38, 10);
-
-pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
-pub const ACCENT_VIOLET_BG: Color32 = Color32::from_rgb(43, 27, 78);
-
-pub const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
-pub const ACCENT_ROSE_BG: Color32 = Color32::from_rgb(63, 18, 29);
+pub const ACCENT: Color32 = Color32::from_rgb(62, 196, 140);
+pub const ACCENT_BG: Color32 = Color32::from_rgb(17, 44, 35);
+pub const WARN: Color32 = Color32::from_rgb(222, 170, 76);
+/// Only for a hovered action that undoes FocusGate's work.
+pub const DANGER: Color32 = Color32::from_rgb(232, 86, 86);
+pub const DANGER_BG: Color32 = Color32::from_rgb(58, 22, 24);
 
 // ── Type scale (logical points) ────────────────────────────────────────────
 /// Pills and uppercase section labels (always semibold).
@@ -43,23 +37,22 @@ pub const FS_SMALL: f32 = 12.0;
 pub const FS_BODY: f32 = 13.0;
 /// App names and emphasized row text.
 pub const FS_EMPH: f32 = 14.0;
-/// Small stat counters.
-pub const FS_STAT: f32 = 16.0;
-/// Brand title.
-pub const FS_TITLE: f32 = 16.0;
 /// Page titles.
 pub const FS_PAGE_TITLE: f32 = 17.0;
 /// Hero metric values.
 pub const FS_HERO: f32 = 24.0;
 
 // ── Control rhythm (logical points) ───────────────────────────────────────
-pub const HEADER_ROW_H: f32 = 38.0;
-pub const HEADER_CTRL_H: f32 = 32.0;
 pub const CONTROL_H: f32 = 30.0;
 pub const CHIP_H: f32 = 24.0;
 pub const PILL_H: f32 = 20.0;
 
 const SEMIBOLD_FAMILY: &str = "semibold";
+const ICON_FAMILY: &str = "icons";
+/// Set once the Windows icon font is loaded; without it icons are drawn by hand.
+static ICONS_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The settings gear in the Windows icon fonts (code point E713).
+pub const ICON_SETTINGS: char = '\u{E713}';
 
 // Font metrics (font units, 2048 upm), read from the Windows font files.
 // egui sizes a font so that `size` points == 1 em and rasterises it at a pixel
@@ -90,6 +83,13 @@ pub fn regular(size: f32) -> FontId {
 
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD_FAMILY.into()))
+}
+
+/// The Windows icon font at `size`, or `None` on a system that has neither icon font.
+pub fn icon_font(size: f32) -> Option<FontId> {
+    ICONS_LOADED
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then(|| FontId::new(size, FontFamily::Name(ICON_FAMILY.into())))
 }
 
 pub fn mono(size: f32) -> FontId {
@@ -141,13 +141,13 @@ pub fn apply_theme(ctx: &egui::Context) {
     v.override_text_color = Some(TEXT_PRIMARY);
     v.panel_fill = BG_CANVAS;
     v.window_fill = BG_SURFACE;
-    v.faint_bg_color = Color32::from_rgb(23, 29, 41);
+    v.faint_bg_color = Color32::from_rgb(25, 26, 30);
     v.extreme_bg_color = BG_INPUT;
     v.code_bg_color = BG_INPUT;
     v.window_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(8);
-    v.text_cursor.stroke = Stroke::new(1.5, ACCENT_EMERALD);
+    v.text_cursor.stroke = Stroke::new(1.5, TEXT_PRIMARY);
 
     v.widgets.noninteractive.bg_fill = BG_SURFACE;
     v.widgets.noninteractive.weak_bg_fill = BG_SURFACE;
@@ -170,15 +170,15 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     v.widgets.active.bg_fill = BG_PRESSED;
     v.widgets.active.weak_bg_fill = BG_PRESSED;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_EMERALD);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
     v.widgets.active.fg_stroke = Stroke::new(1.5, TEXT_PRIMARY);
     v.widgets.active.corner_radius = CornerRadius::same(6);
     v.widgets.active.expansion = 0.0;
 
     v.widgets.open = v.widgets.hovered;
 
-    v.selection.bg_fill = Color32::from_rgb(14, 92, 70);
-    v.selection.stroke = Stroke::new(1.5, ACCENT_EMERALD);
+    v.selection.bg_fill = Color32::from_rgb(28, 78, 58);
+    v.selection.stroke = Stroke::new(1.5, ACCENT);
 
     style.visuals = v;
     ctx.set_style(style);
@@ -237,6 +237,17 @@ fn install_windows_fonts(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Name(SEMIBOLD_FAMILY.into()), semibold_chain);
 
+    // Windows 11 ships Segoe Fluent Icons, Windows 10 the older MDL2 set; both hold the gear.
+    let plain = FontTweak::default();
+    if load_font(&mut fonts, &fonts_dir, "icons", "SegoeIcons.ttf", plain)
+        || load_font(&mut fonts, &fonts_dir, "icons", "segmdl2.ttf", plain)
+    {
+        fonts
+            .families
+            .insert(FontFamily::Name(ICON_FAMILY.into()), vec!["icons".into()]);
+        ICONS_LOADED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     ctx.set_fonts(fonts);
 }
 
@@ -273,17 +284,13 @@ pub fn build_app_icon() -> egui::IconData {
             let idx = (y * size + x) * 4;
 
             if dist <= 14.5 {
-                // Dark obsidian rounded badge with emerald/violet aperture ring.
+                // Dark round badge: one accent ring, a light centre.
                 let (r, g, b, a) = if (11.2..=13.6).contains(&dist) {
-                    if dx + dy > 0.0 {
-                        (16, 185, 129, 255) // Emerald
-                    } else {
-                        (167, 139, 250, 255) // Violet
-                    }
+                    (62, 196, 140, 255)
                 } else if dist <= 5.2 {
-                    (56, 189, 248, 255) // Cyan core
+                    (236, 237, 240, 255)
                 } else {
-                    (19, 24, 34, 255)
+                    (21, 22, 25, 255)
                 };
                 rgba[idx] = r;
                 rgba[idx + 1] = g;
@@ -300,11 +307,20 @@ pub fn build_app_icon() -> egui::IconData {
     }
 }
 
-pub fn apply_windows_dark_titlebar() {
+/// The window draws its own top bar, so Windows is only asked for what it still owns: dark
+/// mode, rounded corners and a thin border in the interface's own grey.
+pub fn apply_window_frame() {
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: i32 = 2;
     let title: Vec<u16> = "FocusGate\0".encode_utf16().collect();
+    // COLORREF is 0x00BBGGRR.
+    let border: u32 = (BORDER_STRONG.b() as u32) << 16
+        | (BORDER_STRONG.g() as u32) << 8
+        | BORDER_STRONG.r() as u32;
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
         if !hwnd.is_null() {
@@ -314,6 +330,19 @@ pub fn apply_windows_dark_titlebar() {
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 &enabled as *const i32 as *const _,
                 std::mem::size_of::<i32>() as u32,
+            );
+            // Both are ignored on Windows 10, which has neither.
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &DWMWCP_ROUND as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
             );
         }
     }

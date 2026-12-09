@@ -15,7 +15,6 @@ use eframe::egui::{
 use std::sync::Arc;
 
 const EYEBROW_TRACKING: f32 = 0.6;
-const PILL_PAD_X: f32 = 7.0;
 const SEGMENT_INSET: f32 = 3.0;
 const SEGMENT_GAP: f32 = 2.0;
 const CARET_W: f32 = 9.0;
@@ -56,21 +55,17 @@ impl Tone {
         stroke: BORDER_SUBTLE,
     };
 
-    /// Tinted accent fill with a matching translucent border.
-    pub fn accent(fg: Color32, bg: Color32) -> Self {
-        Self {
-            fg,
-            fill: bg,
-            stroke: fg.linear_multiply(0.45),
-        }
-    }
+    /// The one accent: something that is switched on.
+    pub const ON: Tone = Tone {
+        fg: ACCENT,
+        fill: ACCENT_BG,
+        stroke: Color32::from_rgb(34, 92, 69),
+    };
 }
 
 /// A single option in a [`segmented`] control.
 pub struct Segment<'a> {
     pub label: &'a str,
-    pub fg: Color32,
-    pub bg: Color32,
     pub tip: &'a str,
 }
 
@@ -152,6 +147,27 @@ pub fn text(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response {
     resp
 }
 
+/// Fixed-width table cell, text right-aligned and cap-centred, so a column lines up down the
+/// list whatever the values are.
+pub fn cell(
+    ui: &mut Ui,
+    text: &str,
+    width: f32,
+    height: f32,
+    font: FontId,
+    color: Color32,
+) -> Response {
+    let g = galley(ui, text, font, color);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let ppp = ui.ctx().pixels_per_point();
+        let x = ((rect.right() - g.size().x) * ppp).round() / ppp;
+        let y = cap_centered_top(ui, &g, rect.center().y);
+        ui.painter().galley(Pos2::new(x, y), g, color);
+    }
+    resp
+}
+
 pub fn eyebrow_galley(ui: &Ui, text: &str) -> Arc<Galley> {
     let job = LayoutJob::single_section(
         text.to_owned(),
@@ -179,29 +195,6 @@ pub fn eyebrow(ui: &mut Ui, text: &str) -> Response {
     resp
 }
 
-pub fn pill_width(ui: &Ui, text: &str) -> f32 {
-    text_width(ui, text, semibold(FS_CAPTION)) + 2.0 * PILL_PAD_X
-}
-
-/// Read-only status badge.
-pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
-    let g = galley(ui, text, semibold(FS_CAPTION), fg);
-    let size = Vec2::new(g.size().x + 2.0 * PILL_PAD_X, PILL_H);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let rect = snap_rect(ui, rect);
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(5),
-            bg,
-            Stroke::new(1.0, fg.linear_multiply(0.35)),
-            StrokeKind::Inside,
-        );
-        paint_centered(ui, rect, g);
-    }
-    resp
-}
-
 fn pad_x(height: f32) -> f32 {
     (height * 0.42).round()
 }
@@ -219,7 +212,7 @@ fn interact_colors(resp: &Response, tone: Tone) -> (Color32, Color32) {
         tone.fill
     };
     let stroke = if resp.has_focus() {
-        ACCENT_CYAN
+        TEXT_SECONDARY
     } else if resp.hovered() {
         mix(tone.stroke, tone.fg, 0.35)
     } else {
@@ -261,8 +254,168 @@ pub fn button(ui: &mut Ui, text: &str, font: FontId, tone: Tone, height: f32) ->
     finish(ui, resp, text)
 }
 
-pub fn toggle_chip_width(ui: &Ui, label: &str) -> f32 {
-    button_width(ui, label, semibold(FS_SMALL), CHIP_H)
+/// A button for an action that undoes FocusGate's work: quiet until the pointer is on it, then
+/// red, so it is not pressed by accident.
+pub fn danger_button(ui: &mut Ui, text: &str, font: FontId, height: f32) -> Response {
+    let width = text_width(ui, text, font.clone()) + 2.0 * pad_x(height);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let tone = if resp.hovered() || resp.is_pointer_button_down_on() {
+        Tone {
+            fg: DANGER,
+            fill: DANGER_BG,
+            stroke: DANGER,
+        }
+    } else {
+        Tone::OUTLINE
+    };
+    let g = galley(ui, text, font, tone.fg);
+    paint_button(ui, rect, &resp, g, tone);
+    finish(ui, resp, text)
+}
+
+const TAB_PAD_X: f32 = 12.0;
+
+pub fn tab_width(ui: &Ui, text: &str) -> f32 {
+    text_width(ui, text, semibold(FS_BODY)) + 2.0 * TAB_PAD_X
+}
+
+/// A page tab in the top bar: plain text as tall as the bar, underlined on the bar's bottom
+/// edge when it is the open page.
+pub fn tab(ui: &mut Ui, text: &str, selected: bool, height: f32) -> Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(tab_width(ui, text), height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let color = if selected || resp.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        let g = galley(ui, text, semibold(FS_BODY), color);
+        paint_centered(ui, rect, g);
+        if selected {
+            let line = snap_rect(
+                ui,
+                Rect::from_min_max(
+                    Pos2::new(rect.left() + TAB_PAD_X, rect.bottom() - 2.0),
+                    Pos2::new(rect.right() - TAB_PAD_X, rect.bottom()),
+                ),
+            );
+            ui.painter().rect_filled(line, CornerRadius::ZERO, TEXT_PRIMARY);
+        }
+    }
+    finish(ui, resp, text)
+}
+
+/// Square button with a drawn gear, raised while the settings page is open.
+pub fn gear_button(ui: &mut Ui, selected: bool, size: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let rect = snap_rect(ui, rect);
+        let tone = if selected { Tone::RAISED } else { Tone::QUIET };
+        let (fill, stroke) = interact_colors(&resp, tone);
+        ui.painter().rect(
+            rect,
+            radius(rect.height()),
+            fill,
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+        let color = if selected || resp.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        let c = rect.center();
+        if let Some(font) = icon_font(16.0) {
+            let g = galley(ui, &ICON_SETTINGS.to_string(), font, color);
+            let ppp = ui.ctx().pixels_per_point();
+            let px = |v: f32| (v * ppp).round() / ppp;
+            let pos = Pos2::new(px(c.x - g.size().x * 0.5), px(c.y - g.size().y * 0.5));
+            ui.painter().galley(pos, g, color);
+        } else {
+            for k in 0..8 {
+                let d = Vec2::angled(k as f32 * std::f32::consts::TAU / 8.0);
+                ui.painter()
+                    .line_segment([c + d * 4.8, c + d * 7.2], Stroke::new(2.6, color));
+            }
+            ui.painter().circle_stroke(c, 4.3, Stroke::new(2.0, color));
+        }
+    }
+    finish(ui, resp, "Settings")
+}
+
+/// The three window buttons of the top bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Caption {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// A window button as Windows draws them: flat, as tall as the bar, red only for a hovered
+/// close.
+pub fn caption_button(ui: &mut Ui, kind: Caption, size: Vec2) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hot = resp.hovered() || resp.is_pointer_button_down_on();
+        let (fill, fg) = match (kind, hot) {
+            (Caption::Close, true) => (Color32::from_rgb(196, 43, 28), Color32::WHITE),
+            (_, true) => (BG_HOVER, TEXT_PRIMARY),
+            _ => (Color32::TRANSPARENT, TEXT_SECONDARY),
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::ZERO, fill);
+        // Glyphs sit on whole pixels so their one-pixel lines stay sharp.
+        let ppp = ui.ctx().pixels_per_point();
+        let px = |v: f32| (v * ppp).round() / ppp;
+        let half = 0.5 / ppp;
+        let c = Pos2::new(px(rect.center().x), px(rect.center().y));
+        let line = Stroke::new(1.0, fg);
+        match kind {
+            Caption::Minimize => {
+                painter.hline(c.x - 5.0..=c.x + 5.0, c.y + half, line);
+            }
+            Caption::Maximize => {
+                painter.rect_stroke(
+                    Rect::from_center_size(c, Vec2::splat(10.0)),
+                    CornerRadius::same(1),
+                    line,
+                    StrokeKind::Inside,
+                );
+            }
+            Caption::Restore => {
+                painter.rect_stroke(
+                    Rect::from_min_size(Pos2::new(c.x - 5.0, c.y - 3.0), Vec2::splat(8.0)),
+                    CornerRadius::same(1),
+                    line,
+                    StrokeKind::Inside,
+                );
+                let back = [
+                    Pos2::new(c.x - 3.0 + half, c.y - 3.0),
+                    Pos2::new(c.x - 3.0 + half, c.y - 5.0 + half),
+                    Pos2::new(c.x + 5.0 - half, c.y - 5.0 + half),
+                    Pos2::new(c.x + 5.0 - half, c.y + 3.0 - half),
+                    Pos2::new(c.x + 3.0, c.y + 3.0 - half),
+                ];
+                painter.add(Shape::line(back.to_vec(), line));
+            }
+            Caption::Close => {
+                let d = 5.0;
+                let cross = Stroke::new(1.1, fg);
+                painter.line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], cross);
+                painter.line_segment([c + Vec2::new(-d, d), c + Vec2::new(d, -d)], cross);
+            }
+        }
+    }
+    let label = match kind {
+        Caption::Minimize => "Minimize",
+        Caption::Maximize => "Maximize",
+        Caption::Restore => "Restore",
+        Caption::Close => "Close",
+    };
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    resp
 }
 
 /// Per-app on/off chip; same width in both states so rows never shift.
@@ -270,12 +423,10 @@ pub fn toggle_chip(
     ui: &mut Ui,
     label: &str,
     active: bool,
-    fg: Color32,
-    bg: Color32,
     tooltip: &str,
 ) -> bool {
     let tone = if active {
-        Tone::accent(fg, bg)
+        Tone::ON
     } else {
         Tone::MUTED
     };
@@ -341,7 +492,7 @@ pub fn segmented(
         let resp = ui.interact(seg_rect, ui.id().with((id_salt, i)), Sense::click());
         let is_selected = i == selected;
         let tone = if is_selected {
-            Tone::accent(seg.fg, seg.bg)
+            Tone::RAISED
         } else {
             Tone::QUIET
         };
@@ -475,7 +626,7 @@ pub fn input_field(
     }
 
     let stroke = if resp.has_focus() {
-        ACCENT_EMERALD.linear_multiply(0.75)
+        TEXT_SECONDARY
     } else if frame_resp.hovered() || resp.hovered() {
         BORDER_STRONG
     } else {
@@ -544,37 +695,6 @@ pub fn split_row<S>(
     }
 }
 
-/// Two Segoe UI runs of different sizes sharing one baseline (e.g. a hero value
-/// and its caption). Stacks them if the line would not fit.
-pub fn baseline_pair(
-    ui: &mut Ui,
-    lead: (&str, f32, Color32),
-    trail: (&str, f32, Color32),
-) -> Response {
-    let gl = galley(ui, lead.0, regular(lead.1), lead.2);
-    let gt = galley(ui, trail.0, regular(trail.1), trail.2);
-    let gap = (trail.1 * 0.45).round();
-    let width = gl.size().x + gap + gt.size().x;
-    if width > ui.available_width() {
-        let a = text(ui, lead.0, regular(lead.1), lead.2);
-        return a.union(text(ui, trail.0, regular(trail.1), trail.2));
-    }
-
-    let lead_base = cap_band(ui, &regular(lead.1)).1;
-    let trail_base = cap_band(ui, &regular(trail.1)).1;
-    let baseline = lead_base.max(trail_base);
-    let lead_top = baseline - lead_base;
-    let trail_top = baseline - trail_base;
-    let height = (lead_top + gl.size().y).max(trail_top + gt.size().y);
-
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let lead_w = gl.size().x;
-    let painter = ui.painter();
-    painter.galley(rect.min + Vec2::new(0.0, lead_top), gl, lead.2);
-    painter.galley(rect.min + Vec2::new(lead_w + gap, trail_top), gt, trail.2);
-    resp
-}
-
 #[cfg(test)]
 mod centering_tests {
     //! Renders the real widgets at several DPI scales and measures, in physical
@@ -615,31 +735,16 @@ mod centering_tests {
                     .max_rect(Rect::from_min_size(origin, Vec2::new(1400.0, 60.0)))
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            let segs = ["Monitor", "Light", "Full"].map(|l| Segment {
-                label: l,
-                fg: ACCENT_EMERALD,
-                bg: ACCENT_EMERALD_BG,
-                tip: "",
-            });
-            segmented(&mut child, &format!("seg{row}"), &segs, 2, HEADER_CTRL_H);
+            let segs = ["Monitor", "Light", "Full"].map(|l| Segment { label: l, tip: "" });
+            segmented(&mut child, &format!("seg{row}"), &segs, 2, 32.0);
             for l in ["Apps", "Settings", "Wake All"] {
-                button(&mut child, l, regular(FS_BODY), Tone::RAISED, HEADER_CTRL_H);
+                button(&mut child, l, regular(FS_BODY), Tone::RAISED, 32.0);
             }
             for l in ["All", "Saved", "Ignored"] {
                 button(&mut child, l, regular(FS_SMALL), Tone::OUTLINE, CHIP_H);
             }
             for l in ["Pause", "GPU Saver", "Ignore"] {
-                toggle_chip(&mut child, l, true, ACCENT_VIOLET, ACCENT_VIOLET_BG, "");
-            }
-            for l in [
-                "CPU SAVER",
-                "CPU LIMITED",
-                "ACTIVE",
-                "SLIMMED",
-                "3 PAUSED",
-                "IGNORED",
-            ] {
-                pill(&mut child, l, ACCENT_AMBER, ACCENT_AMBER_BG);
+                toggle_chip(&mut child, l, true, "");
             }
             // Text fields centre by line box, so this checks the theme's FontTweak.
             let mut value = String::from("Filter Ignored");

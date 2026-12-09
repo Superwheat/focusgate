@@ -13,6 +13,10 @@ use std::time::Duration;
 pub struct ApiStatusResponse {
     pub mode: EnforceMode,
     pub enable_gfx_hook: bool,
+    pub compress_live_tabs: bool,
+    pub release_empty_pages: bool,
+    pub empty_released_mb: f64,
+    pub empty_release_rounds: u64,
     pub gfx_dll_available: bool,
     pub foreground_pid: Option<u32>,
     pub api_port: u16,
@@ -24,14 +28,23 @@ pub struct ApiStatusResponse {
     pub frozen: usize,
     pub hooked: usize,
     pub cpu_capped: usize,
+    pub parked_threads: usize,
     pub cig_blocked: usize,
     pub baseline_mb: f64,
     pub current_mb: f64,
     pub commit_mb: f64,
     pub saved_mb: f64,
     pub saved_pct: f64,
+    pub cryo_store_bytes: u64,
+    pub cryo_store_mb: f64,
+    pub live_cryo_attached: usize,
+    pub live_cryo_compressed_bytes: u64,
+    pub live_cryo_compressed_mb: f64,
+    pub live_cryo_store_bytes: u64,
+    pub live_cryo_store_mb: f64,
     pub presents_blocked: u64,
     pub vram_trims: u64,
+    pub mem_pressure_pulses: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,15 +60,22 @@ pub struct ApiProcessEntry {
     pub current_mb: f64,
     pub commit_mb: f64,
     pub saved_mb: f64,
+    pub live_cryo_attached: bool,
+    pub live_cryo_compressed_bytes: u64,
+    pub live_cryo_compressed_mb: f64,
+    pub live_cryo_store_bytes: u64,
+    pub live_cryo_store_mb: f64,
     pub audio_active: bool,
     pub audio_peak: f32,
     pub is_work_active: bool,
     pub is_clipboard_owner: bool,
     pub hooked: bool,
     pub cpu_capped: bool,
+    pub parked_threads: usize,
     pub cig_blocked: bool,
     pub presents_blocked: u64,
     pub vram_trims: u64,
+    pub mem_pressure_pulses: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -192,7 +212,7 @@ fn handle_connection<F>(
         .unwrap_or_else(|e| e.into_inner().clone());
 
     let (status, json_body) = match (method.as_str(), path_clean) {
-        ("GET", "/" | "/api/v1/status") => {
+        ("GET", "/" | "/status" | "/api/v1/status") => {
             let resp = build_status_response(&snap, port);
             (
                 "200 OK",
@@ -371,6 +391,10 @@ fn build_status_response(snap: &ApiSnapshot, port: u16) -> ApiStatusResponse {
     ApiStatusResponse {
         mode: snap.mode,
         enable_gfx_hook: snap.config.enable_gfx_hook,
+        compress_live_tabs: snap.config.compress_live_tabs,
+        release_empty_pages: snap.config.release_empty_pages,
+        empty_released_mb: bytes_to_mb(s.empty_released_bytes),
+        empty_release_rounds: s.empty_release_rounds,
         gfx_dll_available: snap.gfx_dll_available,
         foreground_pid: snap.foreground_pid,
         api_port: port,
@@ -382,14 +406,23 @@ fn build_status_response(snap: &ApiSnapshot, port: u16) -> ApiStatusResponse {
         frozen: s.frozen_count,
         hooked: s.hooked_count,
         cpu_capped: s.cpu_capped_count,
+        parked_threads: s.total_parked_threads,
         cig_blocked: s.cig_blocked_count,
         baseline_mb: bytes_to_mb(s.total_baseline_bytes),
         current_mb: bytes_to_mb(s.total_current_bytes),
         commit_mb: bytes_to_mb(s.total_commit_bytes),
         saved_mb: bytes_to_mb(s.total_saved_bytes),
         saved_pct,
+        cryo_store_bytes: s.total_cryo_stored_bytes,
+        cryo_store_mb: bytes_to_mb(s.total_cryo_stored_bytes),
+        live_cryo_attached: s.total_live_cryo_attached,
+        live_cryo_compressed_bytes: s.total_live_cryo_compressed_bytes,
+        live_cryo_compressed_mb: bytes_to_mb(s.total_live_cryo_compressed_bytes),
+        live_cryo_store_bytes: s.total_live_cryo_store_bytes,
+        live_cryo_store_mb: bytes_to_mb(s.total_live_cryo_store_bytes),
         presents_blocked: s.total_presents_blocked,
         vram_trims: s.total_vram_trims,
+        mem_pressure_pulses: s.total_mem_pressure_pulses,
     }
 }
 
@@ -412,15 +445,22 @@ fn to_api_process(p: &ManagedProcessStatus, mode: EnforceMode) -> ApiProcessEntr
         current_mb: bytes_to_mb(p.working_set_bytes),
         commit_mb: bytes_to_mb(p.commit_bytes),
         saved_mb: bytes_to_mb(p.saved_bytes()),
+        live_cryo_attached: p.live_cryo_attached,
+        live_cryo_compressed_bytes: p.live_cryo_compressed_bytes,
+        live_cryo_compressed_mb: bytes_to_mb(p.live_cryo_compressed_bytes),
+        live_cryo_store_bytes: p.live_cryo_store_bytes,
+        live_cryo_store_mb: bytes_to_mb(p.live_cryo_store_bytes),
         audio_active: p.audio_active,
         audio_peak: p.audio_peak,
         is_work_active: p.is_work_active,
         is_clipboard_owner: p.is_clipboard_owner,
         hooked: h.attached,
         cpu_capped: h.cpu_capped,
+        parked_threads: p.parked_threads,
         cig_blocked: h.cig_blocked,
         presents_blocked: h.presents_blocked,
         vram_trims: h.vram_trims,
+        mem_pressure_pulses: h.mem_pressure_pulses,
     }
 }
 

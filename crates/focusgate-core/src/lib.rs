@@ -1,9 +1,17 @@
+pub mod addon_io;
 pub mod api;
 pub mod audio;
 pub mod control;
+pub mod cryo;
+pub mod dotnet_repair;
+pub mod empty_release;
 pub mod engine;
+pub mod engine_patch;
 pub mod injector;
+pub mod ipc_wake;
+pub mod live_cryo;
 pub mod process;
+pub mod usage;
 pub mod window;
 
 use focusgate_shared::PolicyConfig;
@@ -32,7 +40,7 @@ pub fn load_persistent_config(explicit: Option<&Path>) -> (PolicyConfig, PathBuf
     if let Some(p) = explicit {
         if let Ok(text) = std::fs::read_to_string(p) {
             if let Ok(cfg) = toml::from_str::<PolicyConfig>(&text) {
-                return (cfg, p.to_path_buf());
+                return (cfg.keep_memory_in_ram(), p.to_path_buf());
             }
         }
         return (PolicyConfig::default(), p.to_path_buf());
@@ -42,7 +50,7 @@ pub fn load_persistent_config(explicit: Option<&Path>) -> (PolicyConfig, PathBuf
     if user_path.exists() {
         if let Ok(text) = std::fs::read_to_string(&user_path) {
             if let Ok(cfg) = toml::from_str::<PolicyConfig>(&text) {
-                return (cfg, user_path);
+                return (cfg.keep_memory_in_ram(), user_path);
             }
         }
     }
@@ -51,7 +59,7 @@ pub fn load_persistent_config(explicit: Option<&Path>) -> (PolicyConfig, PathBuf
     if local.exists() {
         if let Ok(text) = std::fs::read_to_string(&local) {
             if let Ok(cfg) = toml::from_str::<PolicyConfig>(&text) {
-                return (cfg, user_path);
+                return (cfg.keep_memory_in_ram(), user_path);
             }
         }
     }

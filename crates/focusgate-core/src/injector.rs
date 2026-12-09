@@ -1,18 +1,23 @@
 use anyhow::{bail, Context, Result};
-use focusgate_shared::is_protected_system_exe;
+use focusgate_shared::{
+    detect_anticheat_by_name, detect_anticheat_on_disk, is_protected_system_process,
+};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
+use windows_sys::Win32::System::ProcessStatus::{
+    K32EnumProcessModulesEx, K32GetModuleBaseNameW, LIST_MODULES_64BIT,
+};
 use windows_sys::Win32::System::Threading::{
     CreateRemoteThread, GetExitCodeThread, IsWow64Process, OpenProcess, WaitForSingleObject,
-    PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-    PROCESS_VM_WRITE,
+    PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 
 type GetProcessMitigationPolicyFn = unsafe extern "system" fn(
@@ -52,12 +57,75 @@ unsafe fn has_cig_microsoft_only_policy(hproc: HANDLE) -> bool {
     ok != 0 && (flags & 0x3) != 0
 }
 
-/// Safely injects `focusgate_gfx_hook.dll` into an explicitly permitted 64-bit user-mode
-/// graphics/UI process. Never touches protected OS processes, anti-cheat processes,
-/// CIG-sandboxed processes, or 32-bit targets.
-pub fn inject_dll_safe(pid: u32, exe_name: &str, dll_path: &Path) -> Result<()> {
-    if is_protected_system_exe(exe_name) {
-        bail!("refusing to inject into protected executable {exe_name}");
+fn is_anticheat_module_name(name_lower: &str) -> bool {
+    const AC_PATTERNS: &[&str] = &[
+        "easyanticheat",
+        "beclient",
+        "battleye",
+        "robloxplayerbeta.dll",
+        "vgk",
+        "vanguard",
+        "faceit",
+        "byfron",
+        "hyperion",
+        "anticheat",
+        "xigncode",
+        "gameguard",
+        "mhyprot",
+        "hoyokprotect",
+        "fairfight",
+        "ricochet",
+        "nprotect",
+        "pnbstr",
+        "blackcipher",
+    ];
+    AC_PATTERNS.iter().any(|pat| name_lower.contains(pat))
+}
+
+/// Inspects loaded 64-bit modules of `hproc` to verify that `dxgi.dll` is actually loaded and no
+/// known anti-cheat module is present before attempting injection.
+unsafe fn inspect_target_modules(hproc: HANDLE) -> (bool, Option<String>) {
+    let mut modules: Vec<HMODULE> = vec![std::ptr::null_mut(); 512];
+    let mut needed: u32 = 0;
+    let ok = K32EnumProcessModulesEx(
+        hproc,
+        modules.as_mut_ptr(),
+        (modules.len() * std::mem::size_of::<HMODULE>()) as u32,
+        &mut needed,
+        LIST_MODULES_64BIT,
+    );
+    if ok == 0 {
+        return (false, None);
+    }
+    let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(modules.len());
+    let mut has_dxgi = false;
+    let mut name_buf = [0u16; 260];
+    for &hmod in &modules[..count] {
+        let len = K32GetModuleBaseNameW(hproc, hmod, name_buf.as_mut_ptr(), name_buf.len() as u32);
+        if len == 0 {
+            continue;
+        }
+        let lower = String::from_utf16_lossy(&name_buf[..len as usize]).to_ascii_lowercase();
+        if is_anticheat_module_name(&lower) {
+            return (false, Some(lower));
+        }
+        if lower == "dxgi.dll" {
+            has_dxgi = true;
+        }
+    }
+    (has_dxgi, None)
+}
+
+/// Safely injects `focusgate_gfx_hook.dll` into an eligible 64-bit user-mode graphics/UI process.
+/// Uses a strict three-stage least-privilege sequence so BattlEye, Easy Anti-Cheat, Roblox Hyperion,
+/// Vanguard, OS, and CIG targets are rejected BEFORE ever requesting `PROCESS_VM_WRITE` or
+/// `PROCESS_CREATE_THREAD` (and before any injection occurs).
+pub fn inject_dll_safe(pid: u32, exe_name: &str, dll_path: &Path, require_dxgi: bool) -> Result<()> {
+    if let Some(ac) = detect_anticheat_by_name(exe_name, None) {
+        bail!(
+            "refusing to inject into {} process {exe_name}",
+            ac.label()
+        );
     }
     let abs_path = dll_path
         .canonicalize()
@@ -72,28 +140,64 @@ pub fn inject_dll_safe(pid: u32, exe_name: &str, dll_path: &Path) -> Result<()> 
     let byte_len = wide_path.len() * std::mem::size_of::<u16>();
 
     unsafe {
+        let session_id = crate::process::query_process_session_id(pid);
+        if session_id == Some(0) {
+            bail!("refusing to inject into Session 0 process pid {pid} ({exe_name})");
+        }
+
+        // Stage 1 (zero invasive rights): open ONLY PROCESS_QUERY_LIMITED_INFORMATION to verify
+        // OS path, on-disk BattlEye / EAC / Roblox Hyperion markers, x64 arch, and CIG policy.
+        let hquery = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hquery.is_null() {
+            bail!("OpenProcess(QUERY_LIMITED) denied for pid {pid} ({exe_name})");
+        }
+        let exe_path = crate::process::query_full_image_path(hquery).unwrap_or_default();
+        if is_protected_system_process(exe_name, &exe_path, session_id) {
+            CloseHandle(hquery);
+            bail!("refusing to inject into protected OS/system process pid {pid} ({exe_name})");
+        }
+        if let Some(ac) = detect_anticheat_on_disk(&exe_path) {
+            CloseHandle(hquery);
+            bail!(
+                "refusing to inject into {} protected game pid {pid} ({exe_name})",
+                ac.label()
+            );
+        }
+
+        let mut is_wow64: i32 = 0;
+        if IsWow64Process(hquery, &mut is_wow64) == 0 || is_wow64 != 0 {
+            CloseHandle(hquery);
+            bail!("skipping non-x64 target pid {pid} ({exe_name})");
+        }
+        if has_cig_microsoft_only_policy(hquery) {
+            CloseHandle(hquery);
+            bail!("skipping CIG-protected sandbox pid {pid} ({exe_name})");
+        }
+        CloseHandle(hquery);
+
+        // Stage 2 (read-only module check): verify dxgi.dll is loaded and no anti-cheat DLL
+        // is present BEFORE ever opening PROCESS_VM_WRITE or PROCESS_CREATE_THREAD.
+        let hread = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if hread.is_null() {
+            bail!("OpenProcess(VM_READ) denied for pid {pid} ({exe_name})");
+        }
+        let (has_dxgi, ac_module) = inspect_target_modules(hread);
+        CloseHandle(hread);
+        if let Some(ac) = ac_module {
+            bail!("refusing to inject into anti-cheat guarded pid {pid} ({exe_name}, module {ac})");
+        }
+        if require_dxgi && !has_dxgi {
+            bail!("skipping non-DXGI target pid {pid} ({exe_name})");
+        }
+
+        // Stage 3: all read-only & anti-cheat gates passed; open injection handle.
         let access = PROCESS_CREATE_THREAD
             | PROCESS_QUERY_INFORMATION
             | PROCESS_VM_OPERATION
-            | PROCESS_VM_WRITE
-            | PROCESS_VM_READ;
+            | PROCESS_VM_WRITE;
         let hproc = OpenProcess(access, 0, pid);
         if hproc.is_null() {
             bail!("OpenProcess denied for pid {pid} ({exe_name})");
-        }
-
-        // Verify target matches our native x64 architecture (not WOW64 32-bit).
-        let mut is_wow64: i32 = 0;
-        if IsWow64Process(hproc, &mut is_wow64) == 0 || is_wow64 != 0 {
-            CloseHandle(hproc);
-            bail!("skipping non-x64 target pid {pid} ({exe_name})");
-        }
-
-        // Skip processes with Code Integrity Guard (e.g. Chrome sandboxed GPU) cleanly before
-        // ever calling CreateRemoteThread.
-        if has_cig_microsoft_only_policy(hproc) {
-            CloseHandle(hproc);
-            bail!("skipping CIG-protected sandbox pid {pid} ({exe_name})");
         }
 
         let k32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();

@@ -2,7 +2,18 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 pub const SHARED_MEM_MAGIC: u32 = 0x4647_4154; // "FGAT"
-pub const SHARED_MEM_VERSION: u32 = 1;
+pub const SHARED_MEM_VERSION: u32 = 2;
+
+pub const HOOK_FLAG_DXGI: u32 = 1 << 0;
+pub const HOOK_FLAG_MEM_PRESSURE: u32 = 1 << 1;
+
+/// Values for `SharedProcessControl::mem_pressure_active`.
+pub const MEM_PRESSURE_OFF: u32 = 0;
+/// Unfocused (early or playing audio): non-destructive GC, occlusion, clean-page eviction.
+pub const MEM_PRESSURE_ACTIVE_GC: u32 = 1;
+/// Unfocused & silent past hibernate delay: full CEF UI teardown (`about:blank`, reloads on focus)
+/// plus aggressive V8 background compaction and clean-page eviction (0 pagefile).
+pub const MEM_PRESSURE_HIBERNATE_UI: u32 = 2;
 
 pub fn control_mapping_name(pid: u32) -> String {
     format!("Local\\FocusGate_Ctrl_{pid}")
@@ -11,6 +22,87 @@ pub fn control_mapping_name(pid: u32) -> String {
 pub fn wake_event_name(pid: u32) -> String {
     format!("Local\\FocusGate_Wake_{pid}")
 }
+
+pub const DOTNET_REPAIR_MAGIC: u32 = 0x4647_444E; // "FGDN"
+pub const DOTNET_REPAIR_VERSION: u32 = 1;
+
+pub const DOTNET_REPAIR_STATUS_IDLE: u32 = 0;
+pub const DOTNET_REPAIR_STATUS_WALKING: u32 = 1;
+pub const DOTNET_REPAIR_STATUS_CUTTING: u32 = 2;
+pub const DOTNET_REPAIR_STATUS_COLLECTING: u32 = 3;
+pub const DOTNET_REPAIR_STATUS_ABORTED: u32 = 4;
+pub const DOTNET_REPAIR_STATUS_ERROR: u32 = 5;
+
+/// Revision of the managed repair module. An app keeps a loaded module until it exits and the
+/// runtime refuses a second assembly of the same name, so a changed module needs a new name and
+/// its own channel to get into apps that still hold the old one. Bump this together with the
+/// `AssemblyName` in `FocusGate.LeakRepair.csproj` and `Rev` in `SharedControl.cs`.
+pub const DOTNET_REPAIR_REV: u32 = 2;
+
+pub fn dotnet_repair_mapping_name(pid: u32) -> String {
+    format!("Local\\FocusGate_DotNetRepair_r{DOTNET_REPAIR_REV}_{pid}")
+}
+
+pub fn dotnet_repair_wake_event_name(pid: u32) -> String {
+    format!("Local\\FocusGate_DotNetRepair_Wake_r{DOTNET_REPAIR_REV}_{pid}")
+}
+
+/// Shared memory control block mapped by FocusGate and `FocusGate.LeakRepair` into
+/// `Local\FocusGate_DotNetRepair_<pid>`. Exact 128-byte layout shared with C#.
+#[repr(C, align(64))]
+pub struct SharedDotNetRepairControl {
+    pub magic: AtomicU32,
+    pub version: AtomicU32,
+    pub request_seq: AtomicU64,
+    pub completed_seq: AtomicU64,
+    pub status: AtomicU32,
+    pub abort_requested: AtomicU32,
+    pub daemon_heartbeat_ms: AtomicU64,
+    pub framework_flags: AtomicU32,
+    pub last_closed_windows: AtomicU32,
+    pub last_walked_objects: AtomicU64,
+    pub last_edges_cut: AtomicU64,
+    pub last_edges_skipped: AtomicU64,
+    pub last_heap_before_bytes: AtomicU64,
+    pub last_heap_after_bytes: AtomicU64,
+    pub last_elapsed_ms: AtomicU64,
+    pub last_max_ui_slice_ms: AtomicU64,
+    pub total_repairs: AtomicU64,
+    pub total_edges_cut: AtomicU64,
+    pub daemon_pid: AtomicU32,
+    pub _pad: AtomicU32,
+}
+
+impl SharedDotNetRepairControl {
+    pub fn init(&self, now_ms: u64, daemon_pid: u32) {
+        use std::sync::atomic::Ordering::Release;
+        self.magic.store(DOTNET_REPAIR_MAGIC, Release);
+        self.version.store(DOTNET_REPAIR_VERSION, Release);
+        self.request_seq.store(0, Release);
+        self.completed_seq.store(0, Release);
+        self.status.store(DOTNET_REPAIR_STATUS_IDLE, Release);
+        self.abort_requested.store(0, Release);
+        self.daemon_heartbeat_ms.store(now_ms, Release);
+        self.framework_flags.store(0, Release);
+        self.last_closed_windows.store(0, Release);
+        self.last_walked_objects.store(0, Release);
+        self.last_edges_cut.store(0, Release);
+        self.last_edges_skipped.store(0, Release);
+        self.last_heap_before_bytes.store(0, Release);
+        self.last_heap_after_bytes.store(0, Release);
+        self.last_elapsed_ms.store(0, Release);
+        self.last_max_ui_slice_ms.store(0, Release);
+        self.total_repairs.store(0, Release);
+        self.total_edges_cut.store(0, Release);
+        self.daemon_pid.store(daemon_pid, Release);
+        self._pad.store(0, Release);
+    }
+}
+
+/// How often a frozen app with a live connection is woken so its keep-alive goes out on time.
+/// Every keep-alive is late by up to this much; Discord's server drops the connection when two
+/// keep-alives (41.25 s apart when on time) end up ~60 s apart.
+pub const KEEP_ALIVE_WAKE_INTERVAL_MS: u64 = 12_000;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +153,16 @@ pub struct SharedProcessControl {
     /// Daemon heartbeat timestamp (unix millis) so the DLL fails-open to Passthrough
     /// if the daemon dies unexpectedly.
     pub daemon_heartbeat_ms: AtomicU64,
+    /// Bitmask of `HOOK_FLAG_*` selecting which in-process hooks to install.
+    pub hook_flags: AtomicU32,
+    /// Set to 1 while the process is unfocused and eligible for memory-pressure signaling;
+    /// immediately cleared to 0 on focus/hover so real Windows memory stats return instantly.
+    pub mem_pressure_active: AtomicU32,
+    /// Incrementing sequence number written by daemon to trigger a bounded Chromium/Electron/Gecko
+    /// `GlobalMemoryStatusEx` critical memory-pressure pulse (real V8 GC + cache purge + MEM_DECOMMIT).
+    pub mem_pressure_seq: AtomicU64,
+    /// Telemetry: number of `GlobalMemoryStatusEx` pressure notifications delivered to the engine.
+    pub mem_pressure_pulses: AtomicU64,
 }
 
 impl SharedProcessControl {
@@ -78,6 +180,10 @@ impl SharedProcessControl {
         self.vram_trims.store(0, Release);
         self.presents_passed.store(0, Release);
         self.daemon_heartbeat_ms.store(now_ms, Release);
+        self.hook_flags.store(HOOK_FLAG_DXGI, Release);
+        self.mem_pressure_active.store(0, Release);
+        self.mem_pressure_seq.store(0, Release);
+        self.mem_pressure_pulses.store(0, Release);
     }
 }
 
@@ -190,9 +296,9 @@ pub struct AppRule {
     /// Override idle delay before freezing (milliseconds).
     #[serde(default)]
     pub freeze_delay_ms: Option<u64>,
-    /// Optional cryogenic heartbeat pulse interval (ms) for frozen WebSocket apps (e.g. Discord
-    /// 41.25s Gateway timeout): briefly resumes for 1.5s every interval to answer heartbeats &
-    /// deliver notifications, then re-trims and re-suspends so it never disconnects or reloads!
+    /// Optional keep-alive wake-up interval (ms) for frozen apps that hold a live connection
+    /// (e.g. Discord): the app is resumed briefly every interval so its own keep-alive goes out
+    /// and notifications arrive. Values above `KEEP_ALIVE_WAKE_INTERVAL_MS` are clamped to it.
     #[serde(default)]
     pub heartbeat_pulse_ms: Option<u64>,
 }
@@ -235,10 +341,40 @@ pub struct PolicyConfig {
     pub unfreeze_on_hover: bool,
     /// Allow trimming & freezing background browser tabs even while the browser window is focused.
     pub manage_background_browser_tabs: bool,
+    /// Compress cold memory of live browser tabs (and unfreezable Chromium renderers/extensions)
+    /// in RAM while they keep running, restoring ahead of input. Opt-in (default `false`).
+    #[serde(default)]
+    pub compress_live_tabs: bool,
+    /// Give the empty script-heap pages of running Chromium-family apps back to Windows. Nothing
+    /// is stored and nothing goes to disk. On unless switched off.
+    #[serde(default = "default_true")]
+    pub release_empty_pages: bool,
     /// Enable graphics nullification hook (focusgate_gfx_hook.dll) for eligible apps.
     pub enable_gfx_hook: bool,
     /// Only attach graphics hook to apps explicitly marked `allow_gfx_hook = true`.
     pub gfx_hook_allowlist_only: bool,
+    /// Enable specialized Chromium/Electron/CEF/Gecko `BrowserMain` memory-pressure hook so
+    /// unfocused browsers & Electron apps run their own V8 GC, cache eviction, and `MEM_DECOMMIT`
+    /// across all children (including CIG sandboxes) without touching `pagefile.sys`.
+    #[serde(default = "default_true")]
+    pub enable_browser_mem_pressure: bool,
+    /// Force a full garbage collection in unfocused .NET apps (ShareX, PowerToys, ...) once the
+    /// user is idle. Opt-in: a forced collection is blocking (measured ~0.3 s of frozen UI thread
+    /// on ShareX with a free CPU, longer when the app is short of CPU), and its global hotkeys do
+    /// not respond meanwhile.
+    #[serde(default)]
+    pub enable_dotnet_gc: bool,
+    /// Repair leaked closed-window object graphs inside unfocused .NET desktop apps (Avalonia,
+    /// WPF, WinForms on .NET 8+ and .NET Framework 4.x) without restarting them. On unless
+    /// switched off.
+    #[serde(default = "default_true")]
+    pub enable_dotnet_leak_repair: bool,
+    /// Also compress Chromium's allocator pools (not only its script heaps) in frozen window
+    /// processes of browsers and Electron/CEF apps, in RAM. Each freeze takes them only if no
+    /// I/O completing meanwhile can be written into them: no thread of that process has I/O
+    /// queued to it, or every one that does is a native addon reading into its own memory.
+    #[serde(default = "default_true")]
+    pub cryo_allocator_pools: bool,
     /// Minimum sustained disk/file I/O rate (bytes/sec) to treat an unfocused app as performing
     /// an active job (download, compile, export, extraction) and keep it unthrottled.
     #[serde(default = "default_io_work_threshold")]
@@ -246,6 +382,13 @@ pub struct PolicyConfig {
     /// Keep active-job / I/O protection active for this long after work drops off (ms).
     #[serde(default = "default_work_holdoff_ms")]
     pub work_holdoff_ms: u64,
+    /// Physical RAM load threshold (%) required before FocusGate calls `EmptyWorkingSet`.
+    /// - `100` (default): Real RAM only — NEVER force-trim pages to compression/pagefile; uses
+    ///   `MEMORY_PRIORITY_VERY_LOW` + CPU freeze + GPU/VRAM pause instead.
+    /// - `50..=95` (e.g. `85`): Keep apps in real RAM below this %, only trim under high pressure.
+    /// - `0`: Always trim unfocused apps (aggressive legacy mode for low-RAM PCs).
+    #[serde(default = "default_ram_trim_pressure_pct")]
+    pub ram_trim_pressure_pct: u8,
     /// Per-application policy overrides.
     pub app_rules: Vec<AppRule>,
 }
@@ -258,6 +401,10 @@ fn default_work_holdoff_ms() -> u64 {
     5_000
 }
 
+fn default_ram_trim_pressure_pct() -> u8 {
+    100 // Real RAM only by default: zero forced disk/pagefile paging
+}
+
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
@@ -265,173 +412,41 @@ impl Default for PolicyConfig {
             api_enabled: true,
             api_port: 47621,
             poll_interval_ms: 250,
-            throttle_delay_ms: 2_000,
-            trim_delay_ms: 8_000,
-            freeze_delay_ms: 20_000,
-            bg_tab_freeze_delay_ms: 5_000,
+            throttle_delay_ms: 1_000,
+            trim_delay_ms: 4_000,
+            freeze_delay_ms: 8_000,
+            bg_tab_freeze_delay_ms: 3_000,
             retrim_interval_ms: 60_000,
             audio_peak_threshold: 0.0002,
             audio_holdoff_ms: 4_500,
             respect_visible_windows: false,
             unfreeze_on_hover: true,
             manage_background_browser_tabs: true,
+            compress_live_tabs: false,
+            release_empty_pages: true,
             enable_gfx_hook: true,
             gfx_hook_allowlist_only: true,
+            enable_browser_mem_pressure: true,
+            enable_dotnet_gc: false,
+            enable_dotnet_leak_repair: true,
+            cryo_allocator_pools: true,
             io_work_threshold_bytes_per_sec: default_io_work_threshold(),
             work_holdoff_ms: default_work_holdoff_ms(),
-            app_rules: vec![
-                AppRule {
-                    exe: "chrome.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(15_000),
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "msedge.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(15_000),
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "brave.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(15_000),
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "vivaldi.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(15_000),
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "opera.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(15_000),
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "firefox.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(15_000),
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "discord.exe".into(),
-                    exempt: false,
-                    // Freeze at 0% CPU / ~20-50 MB RAM, with a 1.5s heartbeat micro-pulse every
-                    // 28s (under Discord's 41.25s Gateway timeout) so it NEVER reloads on refocus!
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(12_000),
-                    heartbeat_pulse_ms: Some(28_000),
-                },
-                AppRule {
-                    exe: "discordptb.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(12_000),
-                    heartbeat_pulse_ms: Some(28_000),
-                },
-                AppRule {
-                    exe: "discordcanary.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(12_000),
-                    heartbeat_pulse_ms: Some(28_000),
-                },
-                AppRule {
-                    exe: "spotify.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(15_000),
-                    heartbeat_pulse_ms: Some(30_000),
-                },
-                AppRule {
-                    exe: "slack.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: Some(15_000),
-                    heartbeat_pulse_ms: Some(28_000),
-                },
-                AppRule {
-                    exe: "RobloxStudioBeta.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: None,
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "stremio-shell-ng.exe".into(),
-                    exempt: false,
-                    allow_freeze: true,
-                    allow_gfx_hook: true,
-                    freeze_delay_ms: None,
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "code.exe".into(),
-                    exempt: true,
-                    allow_freeze: false,
-                    allow_gfx_hook: false,
-                    freeze_delay_ms: None,
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "cursor.exe".into(),
-                    exempt: true,
-                    allow_freeze: false,
-                    allow_gfx_hook: false,
-                    freeze_delay_ms: None,
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "devenv.exe".into(),
-                    exempt: true,
-                    allow_freeze: false,
-                    allow_gfx_hook: false,
-                    freeze_delay_ms: None,
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "T3 Code (Nightly).exe".into(),
-                    exempt: true,
-                    allow_freeze: false,
-                    allow_gfx_hook: false,
-                    freeze_delay_ms: None,
-                    heartbeat_pulse_ms: None,
-                },
-                AppRule {
-                    exe: "T3 Code.exe".into(),
-                    exempt: true,
-                    allow_freeze: false,
-                    allow_gfx_hook: false,
-                    freeze_delay_ms: None,
-                    heartbeat_pulse_ms: None,
-                },
-            ],
+            ram_trim_pressure_pct: default_ram_trim_pressure_pct(),
+            app_rules: Vec::new(),
         }
     }
 }
 
 impl PolicyConfig {
+    /// Working-set trimming pushed memory to the pagefile and was removed as a feature. Settings
+    /// that reach a running governor from a file or the API go through here, so an old value can
+    /// never switch it back on.
+    pub fn keep_memory_in_ram(mut self) -> Self {
+        self.ram_trim_pressure_pct = default_ram_trim_pressure_pct();
+        self
+    }
+
     pub fn find_rule(&self, exe_name: &str) -> Option<&AppRule> {
         let lower = exe_name.to_ascii_lowercase();
         self.app_rules
@@ -440,286 +455,232 @@ impl PolicyConfig {
     }
 }
 
-/// Immutable OS, shell, audio, terminal, and anti-cheat processes that FocusGate
-/// must NEVER throttle, trim, suspend, or inject into.
-pub fn is_protected_system_exe(exe_name: &str) -> bool {
-    const PROTECTED: &[&str] = &[
-        "system",
-        "registry",
-        "smss.exe",
-        "csrss.exe",
-        "wininit.exe",
-        "winlogon.exe",
-        "services.exe",
-        "lsass.exe",
-        "lsaiso.exe",
-        "svchost.exe",
-        "fontdrvhost.exe",
-        "dwm.exe",
-        "sihost.exe",
-        "taskhostw.exe",
-        "explorer.exe",
-        "shellexperiencehost.exe",
-        "startmenuexperiencehost.exe",
-        "searchhost.exe",
-        "searchapp.exe",
-        "searchindexer.exe",
-        "secure system",
-        "memory compression",
-        "textinputhost.exe",
-        "ctfmon.exe",
-        "runtimebroker.exe",
-        "applicationframehost.exe",
-        "dllhost.exe",
-        "conhost.exe",
-        "openconsole.exe",
-        "windowsterminal.exe",
-        "audiodg.exe",
-        "spoolsv.exe",
-        "wudfhost.exe",
-        "dashost.exe",
-        "msmpeng.exe",
-        "nissrv.exe",
-        "securityhealthservice.exe",
-        "securityhealthsystray.exe",
-        "smartscreen.exe",
-        "nvcontainer.exe",
-        "nvdisplay.container.exe",
-        "amdrsserv.exe",
-        "radeonsoftware.exe",
-        "igfxem.exe",
-        // Real-time VPNs, audio mixers, and input/typing assistants
-        "cloudflare warp.exe",
-        "warp-svc.exe",
-        "omnicorrect.exe",
-        "steelseriesgg.exe",
-        "steelseriessonarsvc.exe",
-        "steelseriesengine.exe",
-        // Anti-cheat & DRM services — never touch or inject.
-        "vgc.exe",
-        "vgtray.exe",
-        "easyanticheat.exe",
-        "easyanticheat_eos.exe",
-        "beservice.exe",
-        "bedaisy.exe",
-        "faceitservice.exe",
-        "faceitclient.exe",
-        "pnbstrb.exe",
-        "gameguard.des",
-        "focusgate.exe",
-        "focusgate-ui.exe",
-    ];
-    let lower = exe_name.to_ascii_lowercase();
-    PROTECTED.iter().any(|&p| p == lower) || is_protected_work_exe(&lower)
+/// Identified anti-cheat runtime protecting a process (detected read-only without injection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AntiCheatKind {
+    BattlEye,
+    EasyAntiCheat,
+    RobloxHyperion,
+    Vanguard,
+    Other,
 }
 
-/// Compilers, linkers, build systems, runtimes, shells, renderers, archivers, and transfer tools
-/// that represent real user jobs and must NEVER be throttled, CPU-capped, trimmed, or suspended.
-/// Any windowed parent app that currently has one of these as a descendant is also protected.
-pub fn is_protected_work_exe(exe_name: &str) -> bool {
-    const WORK_EXES: &[&str] = &[
-        // Compilers, linkers, assemblers & build systems
-        "cargo.exe",
-        "rustc.exe",
-        "rustdoc.exe",
-        "rust-analyzer.exe",
-        "rustup.exe",
-        "cl.exe",
-        "link.exe",
-        "lib.exe",
-        "ml64.exe",
-        "mspdbsrv.exe",
-        "vctip.exe",
-        "lld.exe",
-        "lld-link.exe",
-        "clang.exe",
-        "clang++.exe",
-        "clang-cl.exe",
-        "clangd.exe",
-        "gcc.exe",
-        "g++.exe",
-        "ld.exe",
-        "as.exe",
-        "cmake.exe",
-        "ctest.exe",
-        "ninja.exe",
-        "make.exe",
-        "nmake.exe",
-        "msbuild.exe",
-        "dotnet.exe",
-        "csc.exe",
-        "vbcscompiler.exe",
-        "javac.exe",
-        "java.exe",
-        "javaw.exe",
-        "gradle.exe",
-        "mvn.exe",
-        "go.exe",
-        "zig.exe",
-        "scons.exe",
-        "bazel.exe",
-        "buck2.exe",
-        "sccache.exe",
-        "ccache.exe",
-        // JS/TS/Python/dev runtimes & bundlers
-        "node.exe",
-        "bun.exe",
-        "deno.exe",
-        "npm.exe",
-        "npx.exe",
-        "pnpm.exe",
-        "yarn.exe",
-        "esbuild.exe",
-        "swc.exe",
-        "tsc.exe",
-        "python.exe",
-        "pythonw.exe",
-        "py.exe",
-        "uv.exe",
-        "pip.exe",
-        "pytest.exe",
-        "renium.exe",
-        "rbx.exe",
-        "rojo.exe",
-        "wally.exe",
-        // Video/audio/3D rendering, encoding & recording
-        "ffmpeg.exe",
-        "ffprobe.exe",
-        "handbrakecli.exe",
-        "handbrake.exe",
-        "blender.exe",
-        "obs64.exe",
-        "obs32.exe",
-        "obs-ffmpeg-mux.exe",
-        // VCS, archives, file transfers, installers, containers & shells
-        "git.exe",
-        "git-remote-https.exe",
-        "git-lfs.exe",
-        "ssh.exe",
-        "scp.exe",
-        "sftp.exe",
-        "rsync.exe",
-        "robocopy.exe",
-        "xcopy.exe",
-        "7z.exe",
-        "7zg.exe",
-        "7za.exe",
-        "rar.exe",
-        "winrar.exe",
-        "tar.exe",
-        "curl.exe",
-        "wget.exe",
-        "aria2c.exe",
-        "msiexec.exe",
-        "winget.exe",
-        "choco.exe",
-        "wsl.exe",
-        "wslhost.exe",
-        "vmmem",
-        "vmmemwsl",
-        "docker.exe",
-        "dockerd.exe",
-        "com.docker.backend.exe",
-        "cmd.exe",
-        "powershell.exe",
-        "pwsh.exe",
-        "bash.exe",
-        "sh.exe",
-        "mintty.exe",
-        "alacritty.exe",
-        "wezterm-gui.exe",
-        "kitty.exe",
-        // IDEs, coding tools, AI agents, MCP servers & local LLM runtimes
-        "code.exe",
-        "cursor.exe",
-        "devenv.exe",
-        "rider64.exe",
-        "clion64.exe",
-        "idea64.exe",
-        "pycharm64.exe",
-        "webstorm64.exe",
-        "goland64.exe",
-        "rustrover64.exe",
-        "zed.exe",
-        "windsurf.exe",
-        "t3 code.exe",
-        "t3 code (nightly).exe",
-        "antigravity.exe",
-        "agy.exe",
-        "claude.exe",
-        "codex.exe",
-        "opencode.exe",
-        "gemini.exe",
-        "aider.exe",
-        "ollama.exe",
-        "ollama_llama_server.exe",
-        "llama-server.exe",
-        "llama-cli.exe",
-        "lm studio.exe",
-        "fastsh.exe",
-        "loom.exe",
-        "language_server_windows_x64.exe",
-    ];
-    let lower = exe_name.to_ascii_lowercase();
-    WORK_EXES.iter().any(|&w| w == lower)
-        || lower.starts_with("antigravity")
-        || lower.starts_with("t3 code")
-        || lower.contains("mcp-server")
-        || lower.contains("language_server")
+impl AntiCheatKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BattlEye => "BattlEye",
+            Self::EasyAntiCheat => "Easy Anti-Cheat",
+            Self::RobloxHyperion => "Roblox Hyperion",
+            Self::Vanguard => "Riot Vanguard",
+            Self::Other => "Anti-Cheat",
+        }
+    }
 }
 
-/// Known Chromium / Electron / Gecko multi-process app executables where child
-/// processes carry `--type=renderer`, `--type=gpu-process`, etc.
-pub fn is_known_multiprocess_app(exe_name: &str) -> bool {
-    const MULTI: &[&str] = &[
-        "chrome.exe",
-        "msedge.exe",
-        "brave.exe",
-        "vivaldi.exe",
-        "opera.exe",
-        "arc.exe",
-        "chromium.exe",
-        "firefox.exe",
-        "zen.exe",
-        "waterfox.exe",
-        "librewolf.exe",
-        "discord.exe",
-        "discordptb.exe",
-        "discordcanary.exe",
-        "slack.exe",
-        "spotify.exe",
-        "teams.exe",
-        "ms-teams.exe",
-        "notion.exe",
-        "obsidian.exe",
-        "code.exe",
-        "cursor.exe",
-        "steamwebhelper.exe",
-        "epicwebhelper.exe",
-        "webview2.exe",
-        "msedgewebview2.exe",
-    ];
-    let lower = exe_name.to_ascii_lowercase();
-    MULTI.iter().any(|&m| m == lower)
+/// Detects anti-cheat processes and anti-cheat-launched games strictly from process and parent
+/// executable names — zero handles opened, zero injection.
+pub fn detect_anticheat_by_name(
+    exe_name: &str,
+    parent_exe_name: Option<&str>,
+) -> Option<AntiCheatKind> {
+    fn classify_single(name: &str) -> Option<AntiCheatKind> {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "beservice.exe" | "beservice_x64.exe" | "bedaisy.exe")
+            || lower.ends_with("_be.exe")
+            || lower.starts_with("battleye")
+        {
+            return Some(AntiCheatKind::BattlEye);
+        }
+        if lower.starts_with("easyanticheat")
+            || lower == "start_protected_game.exe"
+            || lower.ends_with("_eac.exe")
+            || lower.ends_with("_eac_eos.exe")
+            || lower.contains("_eac_")
+        {
+            return Some(AntiCheatKind::EasyAntiCheat);
+        }
+        if matches!(
+            lower.as_str(),
+            "robloxplayerbeta.exe" | "robloxplayerlauncher.exe"
+        ) {
+            return Some(AntiCheatKind::RobloxHyperion);
+        }
+        if matches!(lower.as_str(), "vgc.exe" | "vgtray.exe") {
+            return Some(AntiCheatKind::Vanguard);
+        }
+        if matches!(lower.as_str(), "pnbstrb.exe" | "gameguard.des" | "sguard64.exe")
+            || lower.starts_with("faceit")
+            || lower.starts_with("eaanticheat")
+            || lower.starts_with("mhyprot")
+            || lower.starts_with("hoyokprotect")
+            || lower.starts_with("xigncode")
+            || lower.starts_with("blackcipher")
+            || lower.starts_with("nexongamesecurity")
+        {
+            return Some(AntiCheatKind::Other);
+        }
+        None
+    }
+
+    classify_single(exe_name).or_else(|| parent_exe_name.and_then(classify_single))
 }
 
-/// Multi-tab web browsers whose inactive tabs can stay frozen even while the browser window is
-/// focused. Electron apps like Discord/Spotify have a single primary UI renderer and must ALWAYS
-/// unlock their renderer when focused.
-pub fn is_multitab_browser_exe(exe_name: &str) -> bool {
-    const BROWSERS: &[&str] = &[
-        "chrome.exe",
-        "msedge.exe",
-        "brave.exe",
-        "vivaldi.exe",
-        "opera.exe",
-        "arc.exe",
-        "chromium.exe",
-        "firefox.exe",
-        "zen.exe",
-        "waterfox.exe",
-        "librewolf.exe",
-    ];
+fn is_generic_library_boundary(dir: &std::path::Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "windows"
+            | "users"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "temp"
+            | "steamapps"
+            | "common"
+            | "games"
+            | "epic games"
+            | "riot games"
+            | "xboxgames"
+            | "windowsapps"
+            | "versions"
+    )
+}
+
+/// Read-only on-disk anti-cheat detection for BattlEye, Easy Anti-Cheat, Roblox Hyperion,
+/// and other kernel anti-cheats. Inspects only files/subfolders adjacent to `exe_path`
+/// (up to 3 ancestor levels, stopping at generic library roots) — NEVER opens the process
+/// with invasive access rights and NEVER injects anything.
+pub fn detect_anticheat_on_disk(exe_path: &str) -> Option<AntiCheatKind> {
+    if exe_path.is_empty() {
+        return None;
+    }
+    let clean = exe_path.strip_prefix(r"\\?\").unwrap_or(exe_path);
+    let path = std::path::Path::new(clean);
+    let mut cur = path.parent()?;
+
+    for depth in 0..=3 {
+        if is_generic_library_boundary(cur) {
+            break;
+        }
+        if let Ok(entries) = std::fs::read_dir(cur) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                // Roblox Hyperion is compiled into RobloxPlayerBeta.dll right next to the client exe.
+                if depth == 0
+                    && matches!(
+                        name.as_str(),
+                        "robloxplayerbeta.dll" | "robloxplayerbeta.exe"
+                    )
+                {
+                    return Some(AntiCheatKind::RobloxHyperion);
+                }
+                // BattlEye folder or binaries (e.g. Game\BattlEye\BEClient_x64.dll, Game_BE.exe).
+                if name == "battleye"
+                    || name.starts_with("beclient")
+                    || name.starts_with("beservice")
+                    || name.ends_with("_be.exe")
+                {
+                    return Some(AntiCheatKind::BattlEye);
+                }
+                // Easy Anti-Cheat / EOS folder or binaries (e.g. EasyAntiCheat\, start_protected_game.exe).
+                if name == "easyanticheat"
+                    || name == "easyanticheat_eos"
+                    || name.starts_with("easyanticheat")
+                    || name == "start_protected_game.exe"
+                    || name.ends_with("_eac.exe")
+                    || name.ends_with("_eac_eos.exe")
+                {
+                    return Some(AntiCheatKind::EasyAntiCheat);
+                }
+                // Riot Vanguard / other kernel anti-cheats.
+                if name == "vgk.sys" {
+                    return Some(AntiCheatKind::Vanguard);
+                }
+                if matches!(
+                    name.as_str(),
+                    "eaanticheat"
+                        | "gameguard"
+                        | "xigncode"
+                        | "blackcipher"
+                        | "nprotect"
+                        | "ace-base"
+                ) || name.starts_with("eaanticheat.")
+                    || name.starts_with("hoyokprotect")
+                    || name.starts_with("mhyprot")
+                    || name == "sguard64.exe"
+                {
+                    return Some(AntiCheatKind::Other);
+                }
+            }
+        }
+        cur = cur.parent()?;
+    }
+
+    None
+}
+
+/// Kernel anti-cheat / DRM companion processes that FocusGate must never touch or inject into.
+pub fn is_anticheat_exe(exe_name: &str) -> bool {
+    detect_anticheat_by_name(exe_name, None).is_some()
+}
+
+/// Returns true when `exe_path` points to a Windows OS / shell binary inside `%SystemRoot%`
+/// (`System32`, `SysWOW64`, `SystemApps`, `ImmersiveControlPanel`, `WinSxS`, `servicing`, or
+/// `%SystemRoot%\explorer.exe`).
+pub fn is_windows_os_path(exe_path: &str) -> bool {
+    if exe_path.is_empty() {
+        return false;
+    }
+    let normalized = exe_path.replace('/', "\\").to_ascii_lowercase();
+    let clean = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    let sys_root = std::env::var("SystemRoot")
+        .unwrap_or_else(|_| r"C:\Windows".to_string())
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let prefix = if sys_root.ends_with('\\') {
+        sys_root
+    } else {
+        format!("{sys_root}\\")
+    };
+    let Some(rel) = clean.strip_prefix(&prefix) else {
+        return false;
+    };
+    rel == "explorer.exe"
+        || rel.starts_with("system32\\")
+        || rel.starts_with("syswow64\\")
+        || rel.starts_with("systemapps\\")
+        || rel.starts_with("immersivecontrolpanel\\")
+        || rel.starts_with("winsxs\\")
+        || rel.starts_with("servicing\\")
+}
+
+/// Structural safety check for OS, Session 0 service, FocusGate self, and anti-cheat processes
+/// that FocusGate must never throttle, trim, suspend, or inject into.
+pub fn is_protected_system_process(
+    exe_name: &str,
+    exe_path: &str,
+    session_id: Option<u32>,
+) -> bool {
+    if session_id == Some(0) {
+        return true;
+    }
     let lower = exe_name.to_ascii_lowercase();
-    BROWSERS.iter().any(|&b| b == lower)
+    if matches!(
+        lower.as_str(),
+        "system"
+            | "registry"
+            | "secure system"
+            | "memory compression"
+            | "focusgate.exe"
+            | "focusgate-ui.exe"
+    ) {
+        return true;
+    }
+    is_anticheat_exe(&lower) || is_windows_os_path(exe_path)
 }

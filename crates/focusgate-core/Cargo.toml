@@ -7,8 +7,16 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 focusgate-shared = { path = "../focusgate-shared" }
+lz4_flex.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 windows.workspace = true
 windows-sys.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+# Built for tests/cryo_recovery.rs, which loads the two DLLs into a child process.
+fgt-addon = { path = "../test-support/fgt-addon" }
+fgt-host = { path = "../test-support/fgt-host" }

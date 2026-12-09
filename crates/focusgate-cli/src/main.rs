@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use focusgate_core::api::{send_api_request, ApiCommand, ApiServer, ApiSnapshot};
 use focusgate_core::audio::AudioMonitor;
-use focusgate_core::control::{recover_from_ledger, ProcessActuator, WindowsActuator};
+use focusgate_core::control::{
+    recover_from_ledger, run_crash_watchdog, spawn_crash_watchdog, ProcessActuator, WindowsActuator,
+};
 use focusgate_core::engine::{ContainmentEngine, TickSummary};
 use focusgate_core::process::ProcessInspector;
 use focusgate_core::window::WindowTracker;
@@ -89,6 +91,69 @@ enum Commands {
     },
     /// Immediately resume and restore any processes listed in the crash-recovery ledger.
     ThawAll,
+    /// Give one running process's empty script-heap pages back to Windows and print what
+    /// happened. A testing aid: point it at a throwaway process.
+    ReleaseEmpty {
+        #[arg(long)]
+        pid: u32,
+        /// Keep running rounds for this many seconds (0 = one round).
+        #[arg(long, default_value_t = 0)]
+        repeat_secs: u64,
+        /// Seconds between rounds.
+        #[arg(long, default_value_t = 10)]
+        period_secs: u64,
+        /// Only measure; release nothing.
+        #[arg(long)]
+        survey_only: bool,
+        /// Most memory handled inside one pause of the process, in KiB.
+        #[arg(long, default_value_t = 2048)]
+        slice_kib: usize,
+        /// Milliseconds the process runs between two pauses.
+        #[arg(long, default_value_t = 12)]
+        gap_ms: u64,
+        /// Most memory given back in one round, in MiB (0 = no limit).
+        #[arg(long, default_value_t = 0)]
+        max_mib: usize,
+    },
+    /// List the script engine settings found inside an app's engine file. Reads only.
+    EngineMap {
+        /// The engine file: chrome.dll, libcef.dll, or an Electron app's .exe.
+        #[arg(long)]
+        file: PathBuf,
+        /// Print every setting instead of only the named ones.
+        #[arg(long)]
+        all: bool,
+        /// Setting names to print.
+        names: Vec<String>,
+    },
+    /// Change engine setting defaults inside an engine file. A testing aid: point it at a copy.
+    /// The app must be closed, and runs with the new values after it is reopened.
+    EnginePatch {
+        #[arg(long)]
+        file: PathBuf,
+        /// Where the old bytes are kept for undo (default: next to the file).
+        #[arg(long)]
+        record: Option<PathBuf>,
+        /// Changes, each written name=value.
+        #[arg(required = true)]
+        set: Vec<String>,
+    },
+    /// Put back what engine-patch changed.
+    EngineUnpatch {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        record: Option<PathBuf>,
+    },
+    /// Read engine settings back out of a running process.
+    EngineLive {
+        #[arg(long)]
+        pid: u32,
+        /// The engine file the process loaded.
+        #[arg(long)]
+        file: PathBuf,
+        names: Vec<String>,
+    },
     /// Write a documented default focusgate.toml configuration file.
     InitConfig {
         #[arg(long, default_value = "focusgate.toml")]
@@ -135,6 +200,14 @@ enum ApiAction {
 }
 
 fn main() -> Result<()> {
+    let mut raw_args = std::env::args().skip(1);
+    if raw_args.next().as_deref() == Some("--watchdog") {
+        if let Some(pid) = raw_args.next().and_then(|s| s.parse::<u32>().ok()) {
+            let _ = run_crash_watchdog(pid);
+        }
+        return Ok(());
+    }
+
     let cli = Cli::parse();
 
     match cli.command {
@@ -147,8 +220,125 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::ThawAll => {
-            let count = recover_from_ledger()?;
+            let count = focusgate_core::control::recover_from_ledger_as(
+                focusgate_core::control::LedgerActor::Forced,
+            )?;
             println!("FocusGate recovery complete: restored {count} process(es).");
+            Ok(())
+        }
+        Commands::ReleaseEmpty {
+            pid,
+            repeat_secs,
+            period_secs,
+            survey_only,
+            slice_kib,
+            gap_ms,
+            max_mib,
+        } => {
+            use focusgate_core::empty_release::{
+                release_empty_pages_with, ReleaseMemory, ReleasePacing,
+            };
+            let mut memory = ReleaseMemory::default();
+            let gate = std::sync::Mutex::new(());
+            let pacing = ReleasePacing {
+                slice_bytes: slice_kib * 1024,
+                gap_ms,
+                max_release_bytes: if survey_only {
+                    0
+                } else if max_mib > 0 {
+                    max_mib * 1024 * 1024
+                } else {
+                    usize::MAX
+                },
+                ..ReleasePacing::default()
+            };
+            let started = std::time::Instant::now();
+            loop {
+                match release_empty_pages_with(pid, pacing, &mut memory, &gate, &|| true, None) {
+                    Some(r) => println!("{}", serde_json::to_string(&r)?),
+                    None => {
+                        println!("{{\"error\":\"process cannot be opened or has no script heap\"}}");
+                        break;
+                    }
+                }
+                if started.elapsed().as_secs() >= repeat_secs {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(period_secs));
+            }
+            Ok(())
+        }
+        Commands::EngineMap { file, all, names } => {
+            let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let mut map = focusgate_core::engine_patch::map_engine(&bytes)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let total = map.settings.len();
+            if !all {
+                map.settings.retain(|name, _| names.contains(name));
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "settings_in_engine": total, "map": map }))?
+            );
+            Ok(())
+        }
+        Commands::EnginePatch { file, record, set } => {
+            use focusgate_core::engine_patch::{apply_patch, map_engine, plan_patch};
+            let record = record.unwrap_or_else(|| engine_record_path(&file));
+            let mut wants = Vec::new();
+            for item in &set {
+                let (name, value) = item
+                    .split_once('=')
+                    .with_context(|| format!("{item}: write it as name=value"))?;
+                wants.push((name.to_string(), value.to_string()));
+            }
+            let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let map = map_engine(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let plan = plan_patch(&bytes, &map, &wants).map_err(|e| anyhow::anyhow!("{e}"))?;
+            drop(bytes);
+            apply_patch(&file, &record, &plan)?;
+            for p in &plan {
+                println!("{}: {} -> {}", p.name, p.old_text, p.new_text);
+            }
+            Ok(())
+        }
+        Commands::EngineUnpatch { file, record } => {
+            let record = record.unwrap_or_else(|| engine_record_path(&file));
+            let restored = focusgate_core::engine_patch::undo_patch(&file, &record)?;
+            println!("restored {restored} setting(s)");
+            Ok(())
+        }
+        Commands::EngineLive { pid, file, names } => {
+            use focusgate_core::engine_patch::{live_values, map_engine, SettingType};
+            let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let map = map_engine(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+            drop(bytes);
+            let mut wanted = Vec::new();
+            let mut types = Vec::new();
+            for name in &names {
+                let s = map.settings.get(name).with_context(|| format!("no setting {name}"))?;
+                let width = match s.ty {
+                    SettingType::Bool => 1,
+                    SettingType::Int | SettingType::Uint => 4,
+                    _ => 8,
+                };
+                wanted.push((name.clone(), s.value_rva, width));
+                types.push(s.ty);
+            }
+            let module = file.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+            let live = live_values(pid, &module, &wanted)
+                .context("process cannot be read or has not loaded that file")?;
+            for ((name, raw), ty) in live.iter().zip(types) {
+                let mut wide = [0u8; 8];
+                wide[..raw.len()].copy_from_slice(raw);
+                let text = match ty {
+                    SettingType::Bool => (raw[0] != 0).to_string(),
+                    SettingType::Int => (u32::from_le_bytes(wide[..4].try_into().unwrap()) as i32).to_string(),
+                    SettingType::Float => f64::from_bits(u64::from_le_bytes(wide)).to_string(),
+                    _ => u64::from_le_bytes(wide).to_string(),
+                };
+                println!("{name}: {text}");
+            }
             Ok(())
         }
         Commands::Api { port, action } => {
@@ -182,6 +372,12 @@ fn main() -> Result<()> {
             run_daemon(cfg, cfg_path, effective_mode, once, no_tui)
         }
     }
+}
+
+fn engine_record_path(file: &std::path::Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".fgpatch.json");
+    PathBuf::from(name)
 }
 
 fn run_api_cli(port: u16, action: ApiAction) -> Result<()> {
@@ -273,6 +469,12 @@ fn run_daemon(
             eprintln!("Recovered {recovered} process(es) from previous session ledger.");
         }
     }
+    if !once {
+        std::panic::set_hook(Box::new(|_| {
+            let _ = recover_from_ledger();
+        }));
+        spawn_crash_watchdog();
+    }
 
     let running = Arc::new(AtomicBool::new(true));
     {
@@ -358,9 +560,14 @@ fn run_daemon(
                     let _ = save_persistent_config(&cfg_path, &engine.config);
                 }
                 ApiCommand::UpdateConfig(c) => {
+                    let c = c.keep_memory_in_ram();
                     let disabled = engine.config.enable_gfx_hook && !c.enable_gfx_hook;
+                    let disabled_live = engine.config.compress_live_tabs && !c.compress_live_tabs;
                     engine.mode = c.mode;
                     engine.config = c;
+                    if disabled_live {
+                        actuator.live_cryo_detach_all();
+                    }
                     if disabled {
                         actuator.unload_all_gfx_hooks();
                     }
@@ -378,8 +585,13 @@ fn run_daemon(
         }
 
         let now = now_unix_ms();
-        let managed = engine.managed_pids();
+        let urgent_pids = windows.take_urgent_wake_pids();
+        if !urgent_pids.is_empty() {
+            engine.urgent_wake_for_pids(&urgent_pids, now, &mut actuator);
+        }
         let win_snap = windows.snapshot();
+        engine.urgent_wake_for_windows(&win_snap, now, &mut actuator);
+        let managed = engine.managed_pids();
         let proc_snap = inspector.snapshot(&managed);
         let audio_snap = audio.poll(
             now,
@@ -429,18 +641,43 @@ fn run_daemon(
         }
 
         let last_hovered = win_snap.hovered_pid;
+        let last_cursor_pos = win_snap.cursor_pos;
+        let last_input_tick = win_snap.last_input_tick;
+        let live_cryo_watch = engine.has_live_cryo_compressed();
+        let step_ms = if live_cryo_watch { 8 } else { 15 };
         let mut waited = 0u64;
         while waited < poll_ms && running.load(Ordering::SeqCst) {
-            if windows.wait_for_event_or_timeout(Duration::from_millis(15)) {
+            if windows.wait_for_event_or_timeout(Duration::from_millis(step_ms)) {
                 break;
             }
-            if engine.config.unfreeze_on_hover {
+            if live_cryo_watch {
+                let (cur_hovered, cur_pos) = WindowTracker::query_cursor_and_hover();
+                let cur_input_tick = WindowTracker::query_last_input_tick();
+                let cursor_moved = cur_pos != last_cursor_pos;
+                let hover_entered = cur_hovered != last_hovered && cur_hovered.is_some();
+                let input_changed =
+                    cur_input_tick != 0 && last_input_tick != 0 && cur_input_tick != last_input_tick;
+                if cursor_moved || hover_entered || input_changed {
+                    let wake_fg = if input_changed {
+                        win_snap.foreground_pid
+                    } else {
+                        None
+                    };
+                    let _ = engine.urgent_thaw_live_cryo_for_input(
+                        wake_fg,
+                        cur_hovered,
+                        now_unix_ms(),
+                        &mut actuator,
+                    );
+                    break;
+                }
+            } else if engine.config.unfreeze_on_hover {
                 let cur_hovered = WindowTracker::query_hovered_pid();
                 if cur_hovered != last_hovered && cur_hovered.is_some() {
                     break;
                 }
             }
-            waited += 15;
+            waited += step_ms;
         }
     }
 

@@ -1,0 +1,13 @@
+[package]
+name = "fgt-addon"
+description = "Test-only stand-in for a Node native addon that reads a pipe on its own thread. Never shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+windows-sys.workspace = true

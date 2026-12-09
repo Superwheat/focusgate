@@ -5,3 +5,5 @@
 *.tmp
 .DS_Store
 Thumbs.db
+dotnet/**/bin/
+dotnet/**/obj/

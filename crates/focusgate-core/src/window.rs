@@ -9,12 +9,18 @@ use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
+    EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowLongW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostThreadMessageW,
-    WindowFromPoint, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, MSG,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_CAPTION, WS_EX_TOOLWINDOW,
+    WindowFromPoint, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_SWITCHEND, GA_ROOT,
+    GWL_EXSTYLE, GWL_STYLE, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+    WS_CAPTION, WS_EX_TOOLWINDOW,
 };
+
+const OBJID_WINDOW: i32 = 0;
+const CHILDID_SELF: i32 = 0;
 
 /// Snapshot of window focus, hover, visibility, occlusion, and clipboard ownership.
 #[derive(Debug, Clone, Default)]
@@ -23,6 +29,10 @@ pub struct WindowSnapshot {
     pub foreground_hwnd: isize,
     /// PID of the top-level window currently directly underneath the mouse cursor.
     pub hovered_pid: Option<u32>,
+    /// The cursor is on the taskbar's notification area or on its overflow flyout. The user
+    /// is about to click a tray icon, and the app behind that icon has to show its own window:
+    /// nothing in the system does it on its behalf, so a held-down app would answer late.
+    pub tray_hovered: bool,
     /// PIDs that own at least one non-minimized, non-cloaked, non-fully-occluded top-level window.
     pub visible_pids: HashSet<u32>,
     /// PIDs that own any visible/minimized top-level application window.
@@ -33,6 +43,15 @@ pub struct WindowSnapshot {
     pub clipboard_owner_pid: Option<u32>,
     /// Monotonic focus change counter bumped instantaneously by `SetWinEventHook`.
     pub event_seq: u64,
+    /// Milliseconds since the last keyboard or mouse input anywhere in the session. Operations
+    /// that can stall a background app for a moment (a forced GC, for instance) wait for this
+    /// to be large, so they never land while the user is about to press that app's hotkey.
+    pub user_idle_ms: u64,
+    /// Current desktop mouse cursor position `(x, y)` in screen pixels.
+    pub cursor_pos: (i32, i32),
+    /// Raw `LASTINPUTINFO.dwTime` tick of the most recent keyboard or mouse event in the session
+    /// (0 if unavailable or in synthetic tests).
+    pub last_input_tick: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +61,7 @@ struct TopWindow {
     visible: bool,
     minimized: bool,
     cloaked: bool,
+    tool_window: bool,
 }
 
 struct SharedHookState {
@@ -50,6 +70,7 @@ struct SharedHookState {
     wake_callback_fired: AtomicBool,
     wake_lock: Mutex<u64>,
     wake_cv: Condvar,
+    urgent_wake_pids: Mutex<Vec<u32>>,
 }
 
 static HOOK_STATE: std::sync::OnceLock<Arc<SharedHookState>> = std::sync::OnceLock::new();
@@ -58,17 +79,44 @@ unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
+    id_object: i32,
+    id_child: i32,
     _event_thread: u32,
     _event_time: u32,
 ) {
     if let Some(state) = HOOK_STATE.get() {
-        if event == EVENT_SYSTEM_FOREGROUND && !hwnd.is_null() {
+        if matches!(
+            event,
+            EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
+        ) {
+            if id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd.is_null() {
+                return;
+            }
+            if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE)
+                && GetAncestor(hwnd, GA_ROOT) != hwnd
+            {
+                return;
+            }
+        }
+        if matches!(
+            event,
+            EVENT_SYSTEM_FOREGROUND
+                | EVENT_SYSTEM_MINIMIZEEND
+                | EVENT_OBJECT_UNCLOAKED
+                | EVENT_OBJECT_SHOW
+        ) && !hwnd.is_null()
+        {
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid != 0 {
-                state.foreground_pid.store(pid, Ordering::Release);
+                if event == EVENT_SYSTEM_FOREGROUND {
+                    state.foreground_pid.store(pid, Ordering::Release);
+                }
+                if let Ok(mut pending) = state.urgent_wake_pids.lock() {
+                    if !pending.contains(&pid) && pending.len() < 64 {
+                        pending.push(pid);
+                    }
+                }
             }
         }
         let seq = state.event_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -97,6 +145,7 @@ impl WindowTracker {
                     wake_callback_fired: AtomicBool::new(false),
                     wake_lock: Mutex::new(0),
                     wake_cv: Condvar::new(),
+                    urgent_wake_pids: Mutex::new(Vec::new()),
                 })
             })
             .clone();
@@ -111,45 +160,61 @@ impl WindowTracker {
                 tid_clone.store(tid, Ordering::Release);
 
                 let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-                let h1 = SetWinEventHook(
-                    EVENT_SYSTEM_FOREGROUND,
-                    EVENT_SYSTEM_FOREGROUND,
-                    std::ptr::null_mut(),
-                    Some(win_event_proc),
-                    0,
-                    0,
-                    flags,
-                );
-                let h2 = SetWinEventHook(
-                    EVENT_SYSTEM_MINIMIZESTART,
-                    EVENT_SYSTEM_MINIMIZEEND,
-                    std::ptr::null_mut(),
-                    Some(win_event_proc),
-                    0,
-                    0,
-                    flags,
-                );
-                let h3 = SetWinEventHook(
-                    EVENT_OBJECT_CLOAKED,
-                    EVENT_OBJECT_UNCLOAKED,
-                    std::ptr::null_mut(),
-                    Some(win_event_proc),
-                    0,
-                    0,
-                    flags,
-                );
+                let hooks = [
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        std::ptr::null_mut(),
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        flags,
+                    ),
+                    SetWinEventHook(
+                        EVENT_SYSTEM_MOVESIZESTART,
+                        EVENT_SYSTEM_MOVESIZEEND,
+                        std::ptr::null_mut(),
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        flags,
+                    ),
+                    SetWinEventHook(
+                        EVENT_SYSTEM_SWITCHEND,
+                        EVENT_SYSTEM_MINIMIZEEND,
+                        std::ptr::null_mut(),
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        flags,
+                    ),
+                    SetWinEventHook(
+                        EVENT_OBJECT_SHOW,
+                        EVENT_OBJECT_HIDE,
+                        std::ptr::null_mut(),
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        flags,
+                    ),
+                    SetWinEventHook(
+                        EVENT_OBJECT_CLOAKED,
+                        EVENT_OBJECT_UNCLOAKED,
+                        std::ptr::null_mut(),
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        flags,
+                    ),
+                ];
 
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
 
-                if !h1.is_null() {
-                    UnhookWinEvent(h1);
-                }
-                if !h2.is_null() {
-                    UnhookWinEvent(h2);
-                }
-                if !h3.is_null() {
-                    UnhookWinEvent(h3);
+                for h in hooks {
+                    if !h.is_null() {
+                        UnhookWinEvent(h);
+                    }
                 }
             })
             .ok();
@@ -167,25 +232,84 @@ impl WindowTracker {
             .swap(false, Ordering::AcqRel)
     }
 
-    /// Lightweight ~5µs query returning the PID of the top-level window currently under the cursor.
-    pub fn query_hovered_pid() -> Option<u32> {
+    pub fn take_urgent_wake_pids(&self) -> Vec<u32> {
+        self.state
+            .urgent_wake_pids
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    /// Lightweight ~5µs query returning `(hovered_pid, (cursor_x, cursor_y))`.
+    pub fn query_cursor_and_hover() -> (Option<u32>, (i32, i32)) {
         unsafe {
             let mut pt = POINT { x: 0, y: 0 };
             if GetCursorPos(&mut pt) == 0 {
-                return None;
+                return (None, (0, 0));
             }
+            let pos = (pt.x, pt.y);
             let hwnd = WindowFromPoint(pt);
             if hwnd.is_null() {
-                return None;
+                return (None, pos);
             }
             let root = GetAncestor(hwnd, GA_ROOT);
             let target = if !root.is_null() { root } else { hwnd };
             let mut pid = 0u32;
             GetWindowThreadProcessId(target, &mut pid);
             if pid != 0 {
-                Some(pid)
+                (Some(pid), pos)
             } else {
-                None
+                (None, pos)
+            }
+        }
+    }
+
+    /// Lightweight ~5µs query returning the PID of the top-level window currently under the cursor.
+    pub fn query_hovered_pid() -> Option<u32> {
+        Self::query_cursor_and_hover().0
+    }
+
+    /// True while the cursor is on the notification area (the end of a taskbar that holds the
+    /// tray icons and the overflow arrow) or on the tray overflow flyout.
+    pub fn query_tray_hovered() -> bool {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return false;
+            }
+            let hwnd = WindowFromPoint(pt);
+            if hwnd.is_null() {
+                return false;
+            }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let target = if !root.is_null() { root } else { hwnd };
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(target, buf.as_mut_ptr(), buf.len() as i32);
+            if n <= 0 {
+                return false;
+            }
+            let class = String::from_utf16_lossy(&buf[..n as usize]);
+            match class.as_str() {
+                "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" => true,
+                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" => {
+                    let mut r = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetWindowRect(target, &mut r) == 0 {
+                        return false;
+                    }
+                    let (w, h) = (r.right - r.left, r.bottom - r.top);
+                    if w >= h {
+                        // Horizontal taskbar: the icons sit at its trailing end.
+                        pt.x >= r.right - (w / 4).max(460).min(w)
+                    } else {
+                        pt.y >= r.bottom - (h / 4).max(300).min(h)
+                    }
+                }
+                _ => false,
             }
         }
     }
@@ -204,6 +328,35 @@ impl WindowTracker {
                 .wait_timeout_while(guard, timeout, |seq| *seq == start_seq);
         }
         self.take_event_fired()
+    }
+
+    /// Returns `(user_idle_ms, last_input_tick)` via `GetLastInputInfo` (~0.5µs, no hooks).
+    pub fn query_last_input() -> (u64, u32) {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        unsafe {
+            let mut info = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            if GetLastInputInfo(&mut info) == 0 {
+                return (0, 0);
+            }
+            let idle = GetTickCount().wrapping_sub(info.dwTime) as u64;
+            (idle, info.dwTime)
+        }
+    }
+
+    /// Time since the last user input in this session (0 if it cannot be determined, which
+    /// callers must read as "the user is active").
+    pub fn query_user_idle_ms() -> u64 {
+        Self::query_last_input().0
+    }
+
+    /// Raw `LASTINPUTINFO.dwTime` tick for detecting any key press, wheel turn, click, or
+    /// 1-pixel cursor move in the 15 ms wake loop without installing a system-wide hook.
+    pub fn query_last_input_tick() -> u32 {
+        Self::query_last_input().1
     }
 
     pub fn snapshot(&self) -> WindowSnapshot {
@@ -230,7 +383,13 @@ impl WindowTracker {
                 }
             }
 
-            snap.hovered_pid = Self::query_hovered_pid();
+            let (hov_pid, cursor_pos) = Self::query_cursor_and_hover();
+            snap.hovered_pid = hov_pid;
+            snap.cursor_pos = cursor_pos;
+            snap.tray_hovered = Self::query_tray_hovered();
+            let (idle_ms, input_tick) = Self::query_last_input();
+            snap.user_idle_ms = idle_ms;
+            snap.last_input_tick = input_tick;
 
             let clip_hwnd = GetClipboardOwner();
             if !clip_hwnd.is_null() {
@@ -254,7 +413,9 @@ impl WindowTracker {
                     snap.tray_windowed_pids.insert(w.pid);
                     continue;
                 }
-                snap.windowed_pids.insert(w.pid);
+                if !w.tool_window {
+                    snap.windowed_pids.insert(w.pid);
+                }
                 if w.minimized || w.cloaked {
                     continue;
                 }
@@ -270,7 +431,7 @@ impl WindowTracker {
                     pid_rects.entry(w.pid).or_default().push(w.rect);
                 }
                 // Only large opaque-like app windows count as occluders for lower Z-order windows.
-                if width >= 120 && height >= 80 {
+                if !w.tool_window && width >= 120 && height >= 80 {
                     occluders.push(w.rect);
                 }
             }
@@ -302,14 +463,12 @@ impl Drop for WindowTracker {
 unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let visible = IsWindowVisible(hwnd) != 0;
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    if (ex_style & WS_EX_TOOLWINDOW) != 0 {
-        return 1;
-    }
+    let tool_window = (ex_style & WS_EX_TOOLWINDOW) != 0;
     if !visible {
         // Only capture real hidden desktop application windows (e.g. ShareX / Steam in tray)
-        // that have a standard caption style, ignoring invisible helper message windows.
+        // that have a standard caption style, ignoring invisible helper/tool windows.
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        if (style & WS_CAPTION) == 0 {
+        if tool_window || (style & WS_CAPTION) == 0 {
             return 1;
         }
     }
@@ -342,6 +501,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         visible,
         minimized,
         cloaked,
+        tool_window,
     });
     1
 }
