@@ -22,17 +22,11 @@
 
 ## Real numbers
 
-One Windows 11 PC on 9 December 2026, during normal use, with 50 background processes.
+<p align="center">
+  <img src="docs/assets/benchmarks.png?v=2" alt="Memory saved per app, and how fast a paused app is stored and woken" width="100%" />
+</p>
 
-| App | At its peak | In the background | Saved |
-| :--- | ---: | ---: | ---: |
-| Discord | 2.46 GB | 0.68 GB | **1.78 GB** |
-| Chrome (24 processes) | 2.59 GB | 1.52 GB | **1.06 GB** |
-| ShareX | 810 MB | 193 MB | **617 MB** |
-| Spotify | 1.50 GB | 1.07 GB | **430 MB** |
-| **Everything in the background** | **13.7 GB** | **9.2 GB** | **4.5 GB (33%)** |
-
-The compressed copies of all paused apps together took 170 MB. FocusGate itself used about 100 MB of memory and about 1% of the processor.
+FocusGate itself used about 100 MB of memory and about 1% of the processor.
 
 ## What it leaves alone
 
