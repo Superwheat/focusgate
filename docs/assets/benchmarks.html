@@ -3,62 +3,53 @@
 <head>
 <meta charset="utf-8">
 <title>FocusGate benchmarks</title>
+<!-- Source of benchmarks.png. Render 1650 px wide at device scale 2 and crop the bottom. -->
 <style>
   :root {
     --canvas: #0D0E10; --surface: #15161A; --border: #26282E;
-    --text: #ECEDF0; --text-2: #A4A8B0; --text-3: #70747D;
+    --text: #ECEDF0; --text-2: #A4A8B0;
     --before: #7A7F8A; --with: #3EC48C; --badge-bg: #112C23; --badge-line: #225C45;
   }
   * { box-sizing: border-box; margin: 0; }
   html, body { background: var(--canvas); }
   body { width: 1650px; padding: 48px 56px 44px; color: var(--text);
          font-family: "Segoe UI", system-ui, sans-serif; }
-  .head { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 30px; }
-  h1 { font-size: 34px; font-weight: 600; letter-spacing: -0.2px; }
-  .sub { font-size: 17px; color: var(--text-2); margin-top: 8px; }
-  .legend { display: flex; gap: 28px; font-size: 16px; color: var(--text); padding-bottom: 4px; }
+  .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 30px; }
+  h1 { font-size: 36px; font-weight: 600; letter-spacing: -0.2px; }
+  .legend { display: flex; gap: 30px; font-size: 18px; }
   .legend span { display: inline-flex; align-items: center; gap: 10px; }
-  .sw { width: 22px; height: 12px; border-radius: 3px; display: inline-block; }
+  .sw { width: 24px; height: 13px; border-radius: 3px; display: inline-block; }
   .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; margin-bottom: 22px; }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
-  .tile { padding: 22px 26px 22px; }
-  .tile .top { display: flex; justify-content: space-between; align-items: center; min-height: 30px; }
-  .eyebrow { font-size: 13px; font-weight: 600; letter-spacing: 0.7px; color: var(--text-3); }
-  .badge { font-size: 14px; font-weight: 600; color: var(--text); background: var(--badge-bg);
-           border: 1px solid var(--badge-line); border-radius: 7px; padding: 4px 11px; }
-  .fig { display: flex; align-items: baseline; gap: 18px; margin-top: 14px; font-weight: 600; }
+  .tile { padding: 26px 28px; }
+  .tile .label { display: flex; justify-content: space-between; align-items: center;
+                 font-size: 20px; font-weight: 600; min-height: 32px; }
+  .badge { font-size: 16px; font-weight: 600; background: var(--badge-bg);
+           border: 1px solid var(--badge-line); border-radius: 7px; padding: 4px 12px; }
+  .fig { display: flex; align-items: baseline; gap: 18px; margin-top: 16px; font-weight: 600; }
   .fig .a { font-size: 30px; color: var(--text-2); }
-  .fig .arrow { font-size: 22px; color: var(--text-3); font-weight: 400; }
-  .fig .b { font-size: 40px; color: var(--text); }
-  .tile .note { font-size: 15px; color: var(--text-2); margin-top: 10px; }
+  .fig .arrow { font-size: 22px; color: var(--text-2); font-weight: 400; }
+  .fig .b { font-size: 42px; }
   .panels { display: grid; grid-template-columns: 1.18fr 1fr; gap: 22px; }
-  .panel { padding: 26px 28px 24px; }
-  .panel h2 { font-size: 21px; font-weight: 600; }
-  .panel .psub { font-size: 15px; color: var(--text-2); margin-top: 5px; margin-bottom: 22px; }
-  .row { margin-bottom: 20px; }
-  .row:last-of-type { margin-bottom: 0; }
-  .rhead { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
-  .rname { font-size: 16px; font-weight: 600; }
-  .rname small { font-size: 14px; font-weight: 400; color: var(--text-3); margin-left: 8px; }
-  .delta { font-size: 15px; font-weight: 600; color: var(--text); }
+  .panel { padding: 26px 28px; }
+  .panel h2 { font-size: 22px; font-weight: 600; margin-bottom: 24px; }
+  .row { margin-bottom: 22px; }
+  .row:last-child { margin-bottom: 0; }
+  .rhead { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px;
+           font-size: 17px; font-weight: 600; }
   .bar { display: flex; align-items: center; height: 16px; margin-bottom: 2px; }
   .bar i { display: block; height: 14px; border-radius: 0 4px 4px 0; min-width: 3px; }
-  .bar b { font-size: 14px; font-weight: 600; color: var(--text-2); margin-left: 10px; white-space: nowrap; }
+  .bar b { font-size: 15px; font-weight: 600; color: var(--text-2); margin-left: 10px; white-space: nowrap; }
   .bar.with b { color: var(--text); }
   .before i { background: var(--before); }
   .with i { background: var(--with); }
-  .axisnote { font-size: 14px; color: var(--text-3); margin-top: 20px; line-height: 1.45; }
   .one .bar { height: 20px; }
-  .one .row { margin-bottom: 34px; }
-  .one .axisnote { margin-top: 34px; }
+  .one .row { margin-bottom: 40px; }
 </style>
 </head>
 <body>
   <div class="head">
-    <div>
-      <h1>What FocusGate saves</h1>
-      <div class="sub">One Windows 11 PC, 9 December 2026, normal use. Freed memory is really free: nothing goes to the pagefile.</div>
-    </div>
+    <h1>What FocusGate saves</h1>
     <div class="legend">
       <span><i class="sw" style="background:var(--before)"></i>Before</span>
       <span><i class="sw" style="background:var(--with)"></i>With FocusGate</span>
@@ -67,65 +58,59 @@
 
   <div class="tiles">
     <div class="card tile">
-      <div class="top"><span class="eyebrow">BACKGROUND RAM</span><span class="badge">−32%</span></div>
+      <div class="label">Background apps<span class="badge">−32%</span></div>
       <div class="fig"><span class="a">11.3 GB</span><span class="arrow">→</span><span class="b">7.8 GB</span></div>
-      <div class="note">3.6 GB freed across 49 background processes</div>
     </div>
     <div class="card tile">
-      <div class="top"><span class="eyebrow">MEMORY OF A PAUSED APP</span><span class="badge">−87%</span></div>
+      <div class="label">A paused app<span class="badge">−87%</span></div>
       <div class="fig"><span class="a">128 MB</span><span class="arrow">→</span><span class="b">17 MB</span></div>
-      <div class="note">Kept compressed in RAM, restored byte for byte</div>
     </div>
     <div class="card tile">
-      <div class="top"><span class="eyebrow">WAKING IT UP</span></div>
-      <div class="fig"><span class="b">34 ms</span></div>
-      <div class="note">31 ms when every CPU core is busy</div>
+      <div class="label">Time to wake it</div>
+      <div class="fig"><span class="b">0.03 s</span></div>
     </div>
   </div>
 
   <div class="panels">
     <div class="card panel">
-      <h2>Everyday desktop</h2>
-      <div class="psub">Each app before FocusGate limited it, and in the background with FocusGate</div>
+      <h2>Memory</h2>
       <div id="apps"></div>
     </div>
     <div class="card panel one">
-      <h2>Pausing and waking 128 MB</h2>
-      <div class="psub">Real browser memory in a test process, mean of four runs</div>
+      <h2>Speed</h2>
       <div id="speed"></div>
-      <div class="axisnote">Pausing takes longer when the PC is busy, because it waits its turn. Waking does not wait.</div>
     </div>
   </div>
 
 <script>
-  // Live readings from the running app (MB) and four timed runs (ms).
+  // Live readings from the running app (MB), and the mean of four timed runs on 128 MB (ms).
   const apps = [
-    { name: "All background apps", note: "49 processes", before: 11604, now: 7944 },
-    { name: "Discord", note: "", before: 2458, now: 981 },
-    { name: "Chrome", note: "23 processes", before: 2360, now: 1463 },
-    { name: "ShareX", note: "", before: 810, now: 198 },
-    { name: "Spotify", note: "", before: 1518, now: 1164 },
+    { name: "All background apps", before: 11604, now: 7944 },
+    { name: "Discord", before: 2458, now: 981 },
+    { name: "Chrome", before: 2360, now: 1463 },
+    { name: "ShareX", before: 810, now: 198 },
+    { name: "Spotify", before: 1518, now: 1164 },
   ];
   const speed = [
-    { name: "Pause", ms: 98.6 },
-    { name: "Wake", ms: 34.4 },
-    { name: "Pause, every core busy", ms: 208.6 },
-    { name: "Wake, every core busy", ms: 30.9 },
+    { name: "Pausing an app", ms: 98.6 },
+    { name: "Waking it", ms: 34.4 },
+    { name: "Pausing while the PC is busy", ms: 208.6 },
+    { name: "Waking while the PC is busy", ms: 30.9 },
   ];
   const mem = mb => mb >= 1000 ? (mb / 1024).toFixed(mb >= 10240 ? 1 : 2) + " GB" : Math.round(mb) + " MB";
   const W = 560; // width of a full "before" bar
   document.getElementById("apps").innerHTML = apps.map(a => {
     const pct = Math.round((1 - a.now / a.before) * 100);
     return `<div class="row">
-      <div class="rhead"><span class="rname">${a.name}${a.note ? `<small>${a.note}</small>` : ""}</span><span class="delta">−${pct}%</span></div>
+      <div class="rhead"><span>${a.name}</span><span>−${pct}%</span></div>
       <div class="bar before"><i style="width:${W}px"></i><b>${mem(a.before)}</b></div>
       <div class="bar with"><i style="width:${(W * a.now / a.before).toFixed(1)}px"></i><b>${mem(a.now)}</b></div>
     </div>`;
   }).join("");
   const fullScale = 220, SW = 500;
   document.getElementById("speed").innerHTML = speed.map(s => `<div class="row">
-      <div class="rhead"><span class="rname">${s.name}</span></div>
-      <div class="bar with"><i style="width:${(SW * s.ms / fullScale).toFixed(1)}px"></i><b>${Math.round(s.ms)} ms</b></div>
+      <div class="rhead"><span>${s.name}</span></div>
+      <div class="bar with"><i style="width:${(SW * s.ms / fullScale).toFixed(1)}px"></i><b>${(s.ms / 1000).toFixed(2)} s</b></div>
     </div>`).join("");
 </script>
 </body>

@@ -23,7 +23,7 @@
 ## Real numbers
 
 <p align="center">
-  <img src="docs/assets/benchmarks.png?v=2" alt="Memory saved per app, and how fast a paused app is stored and woken" width="100%" />
+  <img src="docs/assets/benchmarks.png?v=3" alt="Memory saved per app, and how fast a paused app is stored and woken" width="100%" />
 </p>
 
 FocusGate itself used about 100 MB of memory and about 1% of the processor.
