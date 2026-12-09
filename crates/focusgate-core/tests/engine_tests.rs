@@ -7,11 +7,11 @@ use focusgate_core::control::{
 };
 use focusgate_core::cryo::{
     compress_chunk_xpress, decompress_chunk_xpress, is_run_worth_decommitting, is_safe_gc_cage,
-    ChunkEncoding, CryoScope,
+    ChunkEncoding, CryoEffort, CryoScope,
 };
 use focusgate_core::engine::{
-    ContainmentEngine, LIVE_CRYO_QUIET_MS, LIVE_CRYO_RECOMPRESS_INTERVAL_MS,
-    LIVE_CRYO_UNFOCUSED_QUIET_MS,
+    cryo_effort_for_pause, ContainmentEngine, LIVE_CRYO_QUIET_MS,
+    LIVE_CRYO_RECOMPRESS_INTERVAL_MS, LIVE_CRYO_UNFOCUSED_QUIET_MS,
 };
 use focusgate_core::live_cryo::LiveCryoPidStats;
 use focusgate_core::process::{
@@ -37,6 +37,7 @@ struct RecordingActuator {
     cryo_stored_by_pid: HashMap<u32, u64>,
     cryo_calls: HashMap<u32, usize>,
     cryo_scopes: HashMap<u32, CryoScope>,
+    cryo_efforts: Vec<(u32, CryoEffort)>,
     cryo_pool_pids: HashSet<u32>,
     cryo_active: HashSet<u32>,
     ws_cap_bytes: HashMap<u32, Option<u64>>,
@@ -69,6 +70,9 @@ struct RecordingActuator {
     live_cryo_default_compressed_bytes: u64,
     live_cryo_default_store_bytes: u64,
     action_log: Vec<(u32, &'static str)>,
+    gpu_low: HashMap<u32, bool>,
+    gpu_low_calls: usize,
+    gpu_low_refuse_pids: HashSet<u32>,
 }
 
 impl RecordingActuator {
@@ -92,6 +96,15 @@ impl ProcessActuator for RecordingActuator {
 
     fn set_cpu_cap(&mut self, pid: u32, capped: bool) -> bool {
         self.cpu_capped.insert(pid, capped);
+        true
+    }
+
+    fn set_gpu_priority_low(&mut self, pid: u32, low: bool) -> bool {
+        self.gpu_low_calls += 1;
+        if low && self.gpu_low_refuse_pids.contains(&pid) {
+            return false;
+        }
+        self.gpu_low.insert(pid, low);
         true
     }
 
@@ -145,10 +158,11 @@ impl ProcessActuator for RecordingActuator {
         true
     }
 
-    fn cryo_compress(&mut self, pid: u32, scope: CryoScope) -> u64 {
+    fn cryo_compress(&mut self, pid: u32, scope: CryoScope, effort: CryoEffort) -> u64 {
         if self.suspended.get(&pid).copied().unwrap_or(false) {
             *self.cryo_calls.entry(pid).or_insert(0) += 1;
             self.cryo_scopes.insert(pid, scope);
+            self.cryo_efforts.push((pid, effort));
             if scope != CryoScope::GcCagesOnly {
                 self.cryo_pool_pids.insert(pid);
             }
@@ -160,7 +174,12 @@ impl ProcessActuator for RecordingActuator {
         }
     }
 
-    fn freeze_with_ipc_wake(&mut self, pid: u32, scope: CryoScope) -> Option<u64> {
+    fn freeze_with_ipc_wake(
+        &mut self,
+        pid: u32,
+        scope: CryoScope,
+        effort: CryoEffort,
+    ) -> Option<u64> {
         if self.ipc_freeze_deny_pids.contains(&pid) {
             return None;
         }
@@ -170,6 +189,7 @@ impl ProcessActuator for RecordingActuator {
         self.action_log.push((pid, "ipc_freeze"));
         *self.cryo_calls.entry(pid).or_insert(0) += 1;
         self.cryo_scopes.insert(pid, scope);
+        self.cryo_efforts.push((pid, effort));
         if scope != CryoScope::GcCagesOnly {
             self.cryo_pool_pids.insert(pid);
         }
@@ -5132,4 +5152,229 @@ fn live_cryo_api_reports_honest_per_process_and_store_inclusive_totals() {
     assert_eq!(row["live_cryo_store_mb"].as_f64(), Some(60.0));
     // Per-process net saved = 400 - (150 + 60) = 190.0 MB.
     assert_eq!(row["saved_mb"].as_f64(), Some(190.0));
+}
+
+/// A game (999) plus a chat app on the second monitor: main process 100, GPU process 101,
+/// window process 102, and a plain desktop app 200.
+fn game_and_companions() -> ProcessSnapshot {
+    let mut procs = ProcessSnapshot::default();
+    for (pid, root, exe, role) in [
+        (100, 100, "ChatApp.exe", ProcessRole::BrowserMain),
+        (101, 100, "ChatApp.exe", ProcessRole::GpuProcess),
+        (102, 100, "ChatApp.exe", ProcessRole::RendererActive),
+        (200, 200, "Player.exe", ProcessRole::NativeApp),
+        (999, 999, "game.exe", ProcessRole::NativeApp),
+    ] {
+        procs.by_pid.insert(pid, make_proc(pid, root, exe, role, 200, NORMAL_PRIORITY_CLASS));
+    }
+    procs
+}
+
+fn game_focused_windows(fullscreen: bool) -> WindowSnapshot {
+    let mut win = WindowSnapshot::default();
+    win.foreground_pid = Some(999);
+    win.foreground_fullscreen = fullscreen;
+    for pid in [100, 200, 999] {
+        win.windowed_pids.insert(pid);
+        win.visible_pids.insert(pid);
+    }
+    win
+}
+
+#[test]
+fn full_screen_game_gets_the_graphics_card_first_and_gives_it_back() {
+    let mut cfg = PolicyConfig::default();
+    cfg.enable_gfx_hook = false;
+    cfg.game_gets_gpu_first = true;
+    let mut engine = ContainmentEngine::new(cfg, EnforceMode::Full, HashSet::new());
+    let mut act = RecordingActuator::default();
+    let procs = game_and_companions();
+    let audio = AudioSnapshot::default();
+
+    // Game in a window: nobody is moved.
+    let mut win = game_focused_windows(false);
+    engine.step(1_000, &win, &procs, &audio, &mut act);
+    assert_eq!(act.gpu_low_calls, 0, "a windowed app is not a reason to hold anyone back");
+
+    // Game full screen: the processes that draw step behind it, in one go, and only those.
+    win.foreground_fullscreen = true;
+    engine.step(1_250, &win, &procs, &audio, &mut act);
+    assert_eq!(act.gpu_low.get(&101), Some(&true), "chat app's GPU process");
+    assert_eq!(act.gpu_low.get(&200), Some(&true), "desktop app");
+    assert_eq!(act.gpu_low.get(&100), None, "main process does not draw");
+    assert_eq!(act.gpu_low.get(&102), None, "window process does not draw");
+    assert_eq!(act.gpu_low.get(&999), None, "the game itself is never touched");
+    let calls = act.gpu_low_calls;
+    for now in [1_500, 5_000, 60_000] {
+        engine.step(now, &win, &procs, &audio, &mut act);
+    }
+    assert_eq!(act.gpu_low_calls, calls, "set once, not on every cycle");
+
+    // The user tabs to the chat app: it is back to normal at once, the other app stays behind
+    // only while something full screen has the focus.
+    win.foreground_pid = Some(100);
+    win.foreground_fullscreen = false;
+    engine.step(60_250, &win, &procs, &audio, &mut act);
+    assert_eq!(act.gpu_low.get(&101), Some(&false));
+    assert_eq!(act.gpu_low.get(&200), Some(&false));
+}
+
+#[test]
+fn game_gpu_priority_is_on_by_default_and_switching_it_off_undoes_it_and_keeps_it_off() {
+    let mut cfg = PolicyConfig::default();
+    cfg.enable_gfx_hook = false;
+    assert!(cfg.game_gets_gpu_first, "automatic: nobody should have to find a switch");
+    // A settings file written before the switch existed gets it too.
+    let old_file = toml::to_string(&cfg).unwrap().replace("game_gets_gpu_first = true
+", "");
+    assert!(!old_file.contains("game_gets_gpu_first"));
+    assert!(toml::from_str::<PolicyConfig>(&old_file).unwrap().game_gets_gpu_first);
+
+    let mut engine = ContainmentEngine::new(cfg, EnforceMode::Full, HashSet::new());
+    let mut act = RecordingActuator::default();
+    let procs = game_and_companions();
+    let audio = AudioSnapshot::default();
+    let win = game_focused_windows(true);
+    engine.step(1_000, &win, &procs, &audio, &mut act);
+    assert_eq!(act.gpu_low.get(&101), Some(&true));
+
+    engine.config.game_gets_gpu_first = false;
+    engine.step(1_250, &win, &procs, &audio, &mut act);
+    assert_eq!(act.gpu_low.get(&101), Some(&false));
+    assert_eq!(act.gpu_low.get(&200), Some(&false));
+    let calls = act.gpu_low_calls;
+    for now in [5_000, 30_000] {
+        engine.step(now, &win, &procs, &audio, &mut act);
+    }
+    assert_eq!(act.gpu_low_calls, calls, "switched off: nothing more is touched");
+}
+
+#[test]
+fn anti_cheat_game_in_a_window_also_counts_and_handing_everything_back_restores_priority() {
+    let mut cfg = PolicyConfig::default();
+    cfg.enable_gfx_hook = false;
+    cfg.game_gets_gpu_first = true;
+    let mut engine = ContainmentEngine::new(cfg, EnforceMode::Full, HashSet::new());
+    let mut act = RecordingActuator::default();
+    let mut procs = game_and_companions();
+    procs.by_pid.get_mut(&999).unwrap().anticheat = Some(focusgate_shared::AntiCheatKind::EasyAntiCheat);
+    let audio = AudioSnapshot::default();
+    let win = game_focused_windows(false);
+
+    engine.step(1_000, &win, &procs, &audio, &mut act);
+    assert_eq!(act.gpu_low.get(&101), Some(&true));
+    assert_eq!(act.gpu_low.get(&999), None);
+
+    // FocusGate handing every app back (exit, log-off, mode change) undoes it.
+    engine.restore_all_tracked(2_000, &mut act);
+    assert_eq!(act.gpu_low.get(&101), Some(&false));
+    assert_eq!(act.gpu_low.get(&200), Some(&false));
+}
+
+#[test]
+fn app_with_its_own_gpu_priority_is_asked_once_and_then_left_alone() {
+    let mut cfg = PolicyConfig::default();
+    cfg.enable_gfx_hook = false;
+    cfg.game_gets_gpu_first = true;
+    let mut engine = ContainmentEngine::new(cfg, EnforceMode::Full, HashSet::new());
+    let mut act = RecordingActuator::default();
+    act.gpu_low_refuse_pids.insert(200);
+    let procs = game_and_companions();
+    let audio = AudioSnapshot::default();
+    let win = game_focused_windows(true);
+    for now in [1_000, 1_250, 5_000, 30_000] {
+        engine.step(now, &win, &procs, &audio, &mut act);
+    }
+    assert_eq!(act.gpu_low.get(&200), None, "refused: never marked as lowered");
+    assert_eq!(act.gpu_low_calls, 2, "one call per drawing process, no retries every cycle");
+}
+
+#[test]
+fn cryo_effort_stays_fast_for_pulsing_and_short_pauses_and_uses_tight_after_lasting_pause() {
+    assert_eq!(cryo_effort_for_pause(false, 0, 0, 0), CryoEffort::Fast);
+    assert_eq!(cryo_effort_for_pause(false, 59_999, 0, 0), CryoEffort::Fast);
+    assert_eq!(cryo_effort_for_pause(false, 60_000, 0, 0), CryoEffort::Tight);
+    assert_eq!(cryo_effort_for_pause(true, 180_000, 0, 0), CryoEffort::Fast);
+    assert_eq!(cryo_effort_for_pause(false, 180_000, 1, 0), CryoEffort::Fast);
+    assert_eq!(cryo_effort_for_pause(false, 180_000, 0, 1), CryoEffort::Fast);
+
+    let mut cfg = PolicyConfig::default();
+    cfg.ram_trim_pressure_pct = 100;
+    cfg.freeze_delay_ms = 10_000;
+    cfg.enable_browser_mem_pressure = false;
+    let mut engine = ContainmentEngine::new(cfg, EnforceMode::Full, HashSet::new());
+    let mut act = RecordingActuator::default();
+
+    let mut procs = ProcessSnapshot::default();
+    procs.by_pid.insert(
+        200,
+        make_proc(200, 200, "obsidian.exe", ProcessRole::BrowserMain, 100, NORMAL_PRIORITY_CLASS),
+    );
+    procs.by_pid.insert(
+        201,
+        make_proc(201, 200, "obsidian.exe", ProcessRole::RendererActive, 250, NORMAL_PRIORITY_CLASS),
+    );
+    procs.by_pid.insert(
+        800,
+        make_proc(800, 800, "Discord.exe", ProcessRole::BrowserMain, 150, NORMAL_PRIORITY_CLASS),
+    );
+    procs.by_pid.insert(
+        801,
+        make_proc(801, 800, "Discord.exe", ProcessRole::RendererActive, 600, NORMAL_PRIORITY_CLASS),
+    );
+    procs.tcp_connected_roots.insert(800);
+    procs.by_pid.insert(
+        9000,
+        make_proc(9000, 9000, "editor.exe", ProcessRole::NativeApp, 100, NORMAL_PRIORITY_CLASS),
+    );
+
+    let mut win = WindowSnapshot::default();
+    win.foreground_pid = Some(9000);
+    win.windowed_pids.insert(200);
+    win.windowed_pids.insert(800);
+    win.windowed_pids.insert(9000);
+    let audio = AudioSnapshot::default();
+
+    let efforts_of = |act: &RecordingActuator, pid: u32| -> Vec<CryoEffort> {
+        act.cryo_efforts
+            .iter()
+            .filter(|&&(p, _)| p == pid)
+            .map(|&(_, e)| e)
+            .collect()
+    };
+
+    // 1. First pause -> both obsidian (201) and Discord (801) use Fast.
+    engine.step(1_000, &win, &procs, &audio, &mut act);
+    engine.step(12_000, &win, &procs, &audio, &mut act);
+    assert_eq!(efforts_of(&act, 201), vec![CryoEffort::Fast]);
+    assert_eq!(efforts_of(&act, 801), vec![CryoEffort::Fast]);
+
+    // 2. Wake obsidian after only 10s (short pause) -> next pause must stay Fast.
+    win.foreground_pid = Some(200);
+    engine.step(22_000, &win, &procs, &audio, &mut act);
+    win.foreground_pid = Some(9000);
+    engine.step(23_000, &win, &procs, &audio, &mut act);
+    engine.step(60_000, &win, &procs, &audio, &mut act);
+    assert_eq!(efforts_of(&act, 201), vec![CryoEffort::Fast, CryoEffort::Fast]);
+
+    // 3. Keep obsidian paused for 70s (>= LASTING_PAUSE_MS), wake, then pause again -> Tight.
+    // Meanwhile step across several Discord 12s heartbeat wakes; Discord must ALWAYS stay Fast.
+    for t in [75_000, 76_000, 90_000, 91_000, 105_000, 106_000] {
+        engine.step(t, &win, &procs, &audio, &mut act);
+    }
+    win.foreground_pid = Some(200);
+    engine.step(135_000, &win, &procs, &audio, &mut act);
+    win.foreground_pid = Some(9000);
+    engine.step(136_000, &win, &procs, &audio, &mut act);
+    engine.step(150_000, &win, &procs, &audio, &mut act);
+    assert_eq!(
+        efforts_of(&act, 201),
+        vec![CryoEffort::Fast, CryoEffort::Fast, CryoEffort::Tight]
+    );
+    let discord_efforts = efforts_of(&act, 801);
+    assert!(discord_efforts.len() >= 2, "expected multiple Discord pulses: {discord_efforts:?}");
+    assert!(
+        discord_efforts.iter().all(|&e| e == CryoEffort::Fast),
+        "keep-alive pulsing Discord must always stay Fast: {discord_efforts:?}"
+    );
 }

@@ -52,7 +52,12 @@ impl ProcessActuator for MockRepairActuator {
     fn set_suspended(&mut self, _pid: u32, _suspended: bool) -> bool {
         true
     }
-    fn cryo_compress(&mut self, _pid: u32, _scope: focusgate_core::cryo::CryoScope) -> u64 {
+    fn cryo_compress(
+        &mut self,
+        _pid: u32,
+        _scope: focusgate_core::cryo::CryoScope,
+        _effort: focusgate_core::cryo::CryoEffort,
+    ) -> u64 {
         0
     }
     fn is_app_window_responsive(&self, _root_pid: u32) -> Option<bool> {

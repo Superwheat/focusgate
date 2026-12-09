@@ -3,7 +3,7 @@ use windows::core::Interface;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     eCapture, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -46,7 +46,15 @@ pub struct AudioMonitor {
     com_initialized: bool,
     // pid -> (last_active_ms, peak, unmuted_stream, capturing)
     last_active_ms: HashMap<u32, (u64, f32, bool, bool)>,
+    /// Active playback and recording devices as `(device, is_capture)`. Listing them is almost
+    /// half the cost of a poll and the list only changes when a device is plugged in or removed,
+    /// so it is refreshed every `ENDPOINT_RESCAN_MS`. Sessions are still read fresh every poll.
+    endpoints: Vec<(IMMDevice, bool)>,
+    endpoints_listed_ms: Option<u64>,
 }
+
+/// How long the list of audio devices is reused before it is read again.
+const ENDPOINT_RESCAN_MS: u64 = 2_000;
 
 impl AudioMonitor {
     pub fn new() -> Self {
@@ -55,6 +63,8 @@ impl AudioMonitor {
         Self {
             com_initialized,
             last_active_ms: HashMap::new(),
+            endpoints: Vec::new(),
+            endpoints_listed_ms: None,
         }
     }
 
@@ -67,14 +77,25 @@ impl AudioMonitor {
         // (peak, has_active_unmuted_render_stream, capturing)
         let mut live_sessions: HashMap<u32, (f32, bool, bool)> = HashMap::new();
 
+        let relist = self
+            .endpoints_listed_ms
+            .map_or(true, |t| now_ms.saturating_sub(t) >= ENDPOINT_RESCAN_MS || now_ms < t);
         unsafe {
-            if let Ok(enumerator) =
-                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            {
-                // Scan all active render (playback) endpoints.
-                scan_flow(&enumerator, eRender, &mut live_sessions, false);
-                // Scan all active capture (microphone) endpoints.
-                scan_flow(&enumerator, eCapture, &mut live_sessions, true);
+            if relist {
+                if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                    &MMDeviceEnumerator,
+                    None,
+                    CLSCTX_ALL,
+                ) {
+                    self.endpoints.clear();
+                    // All active render (playback) endpoints, then all capture (microphone) ones.
+                    list_endpoints(&enumerator, eRender, false, &mut self.endpoints);
+                    list_endpoints(&enumerator, eCapture, true, &mut self.endpoints);
+                    self.endpoints_listed_ms = Some(now_ms);
+                }
+            }
+            for (device, is_capture) in &self.endpoints {
+                scan_device(device, &mut live_sessions, *is_capture);
             }
         }
 
@@ -121,11 +142,11 @@ impl Default for AudioMonitor {
     }
 }
 
-unsafe fn scan_flow(
+unsafe fn list_endpoints(
     enumerator: &IMMDeviceEnumerator,
     flow: windows::Win32::Media::Audio::EDataFlow,
-    out: &mut HashMap<u32, (f32, bool, bool)>,
     is_capture: bool,
+    out: &mut Vec<(IMMDevice, bool)>,
 ) {
     let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
         return;
@@ -133,64 +154,73 @@ unsafe fn scan_flow(
     let Ok(count) = collection.GetCount() else {
         return;
     };
-
     for idx in 0..count {
-        let Ok(device) = collection.Item(idx) else {
-            continue;
-        };
-        let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
-            continue;
-        };
-        let Ok(sessions) = manager.GetSessionEnumerator() else {
-            continue;
-        };
-        let Ok(sess_count) = sessions.GetCount() else {
-            continue;
-        };
+        if let Ok(device) = collection.Item(idx) {
+            out.push((device, is_capture));
+        }
+    }
+}
 
-        for s_idx in 0..sess_count {
-            let Ok(ctrl) = sessions.GetSession(s_idx) else {
-                continue;
-            };
-            let Ok(state) = ctrl.GetState() else {
-                continue;
-            };
-            if state != AudioSessionStateActive {
-                continue;
+/// Reads the sessions of one device. The session manager is activated fresh every time so a
+/// session that just started is always in the list; a device that has gone away simply fails
+/// to activate and is skipped until the next relist drops it.
+unsafe fn scan_device(
+    device: &IMMDevice,
+    out: &mut HashMap<u32, (f32, bool, bool)>,
+    is_capture: bool,
+) {
+    let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+        return;
+    };
+    let Ok(sessions) = manager.GetSessionEnumerator() else {
+        return;
+    };
+    let Ok(sess_count) = sessions.GetCount() else {
+        return;
+    };
+
+    for s_idx in 0..sess_count {
+        let Ok(ctrl) = sessions.GetSession(s_idx) else {
+            continue;
+        };
+        let Ok(state) = ctrl.GetState() else {
+            continue;
+        };
+        if state != AudioSessionStateActive {
+            continue;
+        }
+        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        let Ok(pid) = ctrl2.GetProcessId() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+
+        let muted = ctrl
+            .cast::<ISimpleAudioVolume>()
+            .ok()
+            .and_then(|v| v.GetMute().ok())
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+
+        let peak = ctrl
+            .cast::<IAudioMeterInformation>()
+            .ok()
+            .and_then(|m| m.GetPeakValue().ok())
+            .unwrap_or(0.0);
+
+        let entry = out.entry(pid).or_insert((0.0, false, false));
+        if is_capture {
+            entry.2 = true;
+        } else {
+            if !muted {
+                entry.1 = true;
             }
-            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
-                continue;
-            };
-            let Ok(pid) = ctrl2.GetProcessId() else {
-                continue;
-            };
-            if pid == 0 {
-                continue;
-            }
-
-            let muted = ctrl
-                .cast::<ISimpleAudioVolume>()
-                .ok()
-                .and_then(|v| v.GetMute().ok())
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-
-            let peak = ctrl
-                .cast::<IAudioMeterInformation>()
-                .ok()
-                .and_then(|m| m.GetPeakValue().ok())
-                .unwrap_or(0.0);
-
-            let entry = out.entry(pid).or_insert((0.0, false, false));
-            if is_capture {
-                entry.2 = true;
-            } else {
-                if !muted {
-                    entry.1 = true;
-                }
-                if peak > entry.0 {
-                    entry.0 = peak;
-                }
+            if peak > entry.0 {
+                entry.0 = peak;
             }
         }
     }

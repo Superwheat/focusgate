@@ -4,6 +4,7 @@ use crate::control::is_page_all_zero;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
@@ -14,9 +15,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, MapViewOfFileNuma2, UnmapViewOfFile, UnmapViewOfFile2,
@@ -49,14 +47,17 @@ const FOUR_GIB: usize = 4 * ONE_GIB;
 const MIN_RUN_BYTES: usize = 16 * 1024;
 const CHUNK_BYTES: usize = 256 * 1024;
 const CHUNK_PAGES: usize = CHUNK_BYTES / PAGE_SZ;
-const ZSTD_LEVEL: i32 = 1;
-const ZSTD_WINDOW_LOG: u32 = 18;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const SHUFFLE_TILE_BYTES: usize = 128 * 1024;
+const ZSTD_LEVEL_FAST: i32 = 2;
+const ZSTD_LEVEL_TIGHT: i32 = 6;
+const ZSTD_WINDOW_LOG: u32 = 20;
 const MAX_DIRECT_WPM_RUNS: u32 = 8;
 const WS_BATCH_PAGES: usize = 1024;
 pub const MAX_STORE_BYTES_GLOBAL: usize = 1024 * 1024 * 1024;
 const COMPRESSION_FORMAT_XPRESS_HUFF: u16 = 4;
 const CRYO_IMAGE_MAGIC: u64 = 0x4F59_5243_4554_4746;
-pub const CRYO_IMAGE_VERSION: u32 = 2;
+pub const CRYO_IMAGE_VERSION: u32 = 3;
 const MAX_IMAGE_BYTES: usize = MAX_STORE_BYTES_GLOBAL + 64 * 1024 * 1024;
 const NUMA_NO_PREFERRED_NODE: u32 = 0xFFFF_FFFF;
 const NT_HEAP_SEGMENT_SIGNATURE: u32 = 0xFFEE_FFEE;
@@ -64,6 +65,26 @@ const SEGMENT_HEAP_SIGNATURE: u32 = 0xDDEE_DDEE;
 const NT_HEAP_HEADER_MIN_BYTES: usize = 0x38;
 const SEG_HEAP_SCAN_BYTES: usize = 0x400;
 const SEG_HEAP_MIN_SEGMENT_BYTES: usize = 1024 * 1024;
+
+/// Compression effort chosen once at pause time from already-known pause history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CryoEffort {
+    /// Fast single pass (`zstd` level 2): for keep-alive pulsing apps, first pauses, and short pauses.
+    #[default]
+    Fast,
+    /// Tighter single pass (`zstd` level 6): only for processes without keep-alive wakes whose
+    /// previous pause stayed frozen for at least a minute.
+    Tight,
+}
+
+impl CryoEffort {
+    fn zstd_level(self) -> i32 {
+        match self {
+            CryoEffort::Fast => ZSTD_LEVEL_FAST,
+            CryoEffort::Tight => ZSTD_LEVEL_TIGHT,
+        }
+    }
+}
 
 /// Which private memory classes a cryo pass may compress inside a deep-frozen process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +139,14 @@ type NtQueryInformationProcessFn = unsafe extern "system" fn(
     process_info: *mut c_void,
     process_info_len: u32,
     return_len: *mut u32,
+) -> i32;
+
+type NtWriteVirtualMemoryFn = unsafe extern "system" fn(
+    process_handle: HANDLE,
+    base_address: *mut c_void,
+    buffer: *const c_void,
+    number_of_bytes_to_write: usize,
+    number_of_bytes_written: *mut usize,
 ) -> i32;
 
 #[repr(C)]
@@ -205,6 +234,45 @@ fn nt_query_process_fn() -> Option<NtQueryInformationProcessFn> {
     })
 }
 
+fn nt_write_vm_fn() -> Option<NtWriteVirtualMemoryFn> {
+    static FN: OnceLock<Option<NtWriteVirtualMemoryFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(ntdll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(hmod, b"NtWriteVirtualMemory\0".as_ptr())?;
+        Some(std::mem::transmute_copy(&p))
+    })
+}
+
+unsafe fn write_remote_memory(hproc: HANDLE, remote_va: usize, src: &[u8]) -> bool {
+    if src.is_empty() {
+        return true;
+    }
+    let mut written = 0usize;
+    if let Some(nt_wvm) = nt_write_vm_fn() {
+        nt_wvm(
+            hproc,
+            remote_va as *mut c_void,
+            src.as_ptr() as *const c_void,
+            src.len(),
+            &mut written,
+        ) == 0
+            && written == src.len()
+    } else {
+        WriteProcessMemory(
+            hproc,
+            remote_va as *mut c_void,
+            src.as_ptr() as *const c_void,
+            src.len(),
+            &mut written,
+        ) != 0
+            && written == src.len()
+    }
+}
+
 /// Where a frozen process's compressed pages can be found again: the address of the read-only
 /// view of the cryo image inside the TARGET process, plus the image's identity. Persisted in the
 /// recovery ledger so the pages can be put back even after FocusGate itself is gone.
@@ -252,10 +320,10 @@ impl ChunkEncoding {
     }
 }
 
-// Self-describing cryo image layout: `ImageHeader`, `run_count` x `RunRec`, `chunk_count` x
-// `ChunkRec`, then the compressed blob. It lives in a pagefile-backed section mapped in FocusGate
-// (read-write) AND in the frozen target (read-only). The target's view keeps the section alive
-// if FocusGate is killed, so the watchdog or the next launch can restore from it.
+// Self-describing v3 cryo image layout: `ImageHeader`, `run_count` x `RunRec`, `frame_count` x
+// `FrameRec`, `span_count` x `SpanRec`, then the compressed blob. Lives in a pagefile-backed
+// section mapped in FocusGate (read-write) AND in the frozen target (read-only) so the target's
+// view keeps the section alive if FocusGate is killed.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ImageHeader {
@@ -265,7 +333,9 @@ struct ImageHeader {
     nonce: [u64; 2],
     total_len: u64,
     run_count: u32,
-    chunk_count: u32,
+    frame_count: u32,
+    span_count: u32,
+    _pad: u32,
     blob_offset: u64,
     blob_len: u64,
 }
@@ -283,19 +353,29 @@ struct RunRec {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ChunkRec {
-    va: u64,
+struct FrameRec {
     blob_off: u64,
-    page_mask: u64,
     raw_len: u32,
     stored_len: u32,
     encoding: u32,
+    first_span: u32,
+    span_count: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SpanRec {
+    va: u64,
+    page_mask: u64,
+    raw_len: u32,
     run_index: u32,
 }
 
 const HEADER_SZ: usize = std::mem::size_of::<ImageHeader>();
 const RUN_SZ: usize = std::mem::size_of::<RunRec>();
-const CHUNK_SZ: usize = std::mem::size_of::<ChunkRec>();
+const FRAME_SZ: usize = std::mem::size_of::<FrameRec>();
+const SPAN_SZ: usize = std::mem::size_of::<SpanRec>();
 
 fn read_rec<T: Copy>(bytes: &[u8], off: usize) -> Option<T> {
     let end = off.checked_add(std::mem::size_of::<T>())?;
@@ -325,7 +405,6 @@ struct SharedImage {
 }
 
 unsafe impl Send for SharedImage {}
-unsafe impl Sync for SharedImage {}
 
 impl SharedImage {
     fn create(len: usize) -> Option<Self> {
@@ -539,17 +618,40 @@ impl Drop for ScratchArena {
     }
 }
 
-/// One compressed chunk of a run: target address, raw length, non-zero page mask, encoding,
-/// and where its stored bytes sit (which worker's arena, offset, length).
-#[derive(Clone, Copy)]
-struct PreparedChunk {
+struct PreparedSpan {
     va: usize,
     raw_len: usize,
     page_mask: u64,
+    orig_run_idx: usize,
+}
+
+struct PreparedFrame {
+    raw_len: usize,
     encoding: ChunkEncoding,
     worker: usize,
     arena_off: usize,
     stored_len: usize,
+    spans: Vec<PreparedSpan>,
+}
+
+enum WorkGroup {
+    LargeSlice {
+        run_idx: usize,
+        va: usize,
+        len: usize,
+    },
+    SmallBatch(Vec<(usize, usize, usize)>),
+}
+
+enum WorkResult {
+    LargeSlice {
+        run_idx: usize,
+        frame: Option<PreparedFrame>,
+    },
+    SmallBatch {
+        accepted_runs: Vec<usize>,
+        frame: Option<PreparedFrame>,
+    },
 }
 
 fn compress_thread_count() -> usize {
@@ -560,8 +662,8 @@ fn compress_thread_count() -> usize {
 
 fn restore_thread_count() -> usize {
     std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 16))
-        .unwrap_or(8)
+        .map(|n| (n.get() / 2).clamp(1, 8))
+        .unwrap_or(4)
 }
 
 /// Worker threads for compressing and restoring are started once and reused. They must never
@@ -600,453 +702,185 @@ pub(crate) fn restore_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-// =========================================================================
-// Byte-plane lossless transforms (exact inverses, AVX2 with scalar fallback)
-// =========================================================================
-
-fn shuffle2(src: &[u8], dst: &mut [u8]) {
+fn shuffle_block(src: &[u8], dst: &mut [u8], stride: usize) {
     debug_assert_eq!(src.len(), dst.len());
     let n = src.len();
-    let pairs = n / 2;
-    let (p0, rest) = dst.split_at_mut(pairs);
-    let (p1, tail) = rest.split_at_mut(pairs);
-    #[cfg(target_arch = "x86_64")]
-    let mut i = if is_x86_feature_detected!("avx2") {
-        unsafe { shuffle2_avx2(src, p0, p1) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut i = 0;
-    while i < pairs {
-        p0[i] = src[2 * i];
-        p1[i] = src[2 * i + 1];
-        i += 1;
-    }
-    if !tail.is_empty() {
-        tail[0] = src[n - 1];
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn shuffle2_avx2(src: &[u8], p0: &mut [u8], p1: &mut [u8]) -> usize {
-    use std::arch::x86_64::*;
-    let pairs = p0.len();
-    let mask = _mm256_setr_epi8(
-        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
-        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
-    );
-    let mut i = 0usize;
-    while i + 32 <= pairs {
-        let s0 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(2 * i) as *const __m256i),
-            mask,
-        );
-        let s1 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(2 * i + 32) as *const __m256i),
-            mask,
-        );
-        _mm256_storeu_si256(
-            p0.as_mut_ptr().add(i) as *mut __m256i,
-            _mm256_permute4x64_epi64(_mm256_unpacklo_epi64(s0, s1), 0b11_01_10_00),
-        );
-        _mm256_storeu_si256(
-            p1.as_mut_ptr().add(i) as *mut __m256i,
-            _mm256_permute4x64_epi64(_mm256_unpackhi_epi64(s0, s1), 0b11_01_10_00),
-        );
-        i += 32;
-    }
-    i
-}
-
-fn unshuffle2(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    let n = src.len();
-    let pairs = n / 2;
-    let (p0, p1) = (&src[..pairs], &src[pairs..2 * pairs]);
-    #[cfg(target_arch = "x86_64")]
-    let mut i = if is_x86_feature_detected!("avx2") {
-        unsafe { unshuffle2_avx2(p0, p1, dst) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut i = 0;
-    while i < pairs {
-        dst[2 * i] = p0[i];
-        dst[2 * i + 1] = p1[i];
-        i += 1;
-    }
-    if n % 2 == 1 {
-        dst[n - 1] = src[n - 1];
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unshuffle2_avx2(p0: &[u8], p1: &[u8], dst: &mut [u8]) -> usize {
-    use std::arch::x86_64::*;
-    let pairs = p0.len();
-    let mut i = 0usize;
-    while i + 32 <= pairs {
-        let lo = _mm256_loadu_si256(p0.as_ptr().add(i) as *const __m256i);
-        let hi = _mm256_loadu_si256(p1.as_ptr().add(i) as *const __m256i);
-        let a = _mm256_unpacklo_epi8(lo, hi);
-        let b = _mm256_unpackhi_epi8(lo, hi);
-        _mm256_storeu_si256(
-            dst.as_mut_ptr().add(2 * i) as *mut __m256i,
-            _mm256_permute2x128_si256(a, b, 0x20),
-        );
-        _mm256_storeu_si256(
-            dst.as_mut_ptr().add(2 * i + 32) as *mut __m256i,
-            _mm256_permute2x128_si256(a, b, 0x31),
-        );
-        i += 32;
-    }
-    i
-}
-
-fn shuffle4(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    let n = src.len();
-    let count = n / 4;
-    let (p0, r) = dst.split_at_mut(count);
-    let (p1, r) = r.split_at_mut(count);
-    let (p2, r) = r.split_at_mut(count);
-    let (p3, tail) = r.split_at_mut(count);
-    #[cfg(target_arch = "x86_64")]
-    let mut i = if is_x86_feature_detected!("avx2") {
-        unsafe { shuffle4_avx2(src, p0, p1, p2, p3) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut i = 0;
-    while i < count {
-        p0[i] = src[4 * i];
-        p1[i] = src[4 * i + 1];
-        p2[i] = src[4 * i + 2];
-        p3[i] = src[4 * i + 3];
-        i += 1;
-    }
-    if !tail.is_empty() {
-        tail.copy_from_slice(&src[count * 4..]);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn shuffle4_avx2(
-    src: &[u8],
-    p0: &mut [u8],
-    p1: &mut [u8],
-    p2: &mut [u8],
-    p3: &mut [u8],
-) -> usize {
-    use std::arch::x86_64::*;
-    let count = p0.len();
-    let mask = _mm256_setr_epi8(
-        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
-        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
-    );
-    let fix = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    let mut i = 0usize;
-    while i + 32 <= count {
-        let v0 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(4 * i) as *const __m256i),
-            mask,
-        );
-        let v1 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(4 * i + 32) as *const __m256i),
-            mask,
-        );
-        let v2 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(4 * i + 64) as *const __m256i),
-            mask,
-        );
-        let v3 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(4 * i + 96) as *const __m256i),
-            mask,
-        );
-        let t0 = _mm256_unpacklo_epi32(v0, v1);
-        let t1 = _mm256_unpackhi_epi32(v0, v1);
-        let t2 = _mm256_unpacklo_epi32(v2, v3);
-        let t3 = _mm256_unpackhi_epi32(v2, v3);
-        _mm256_storeu_si256(
-            p0.as_mut_ptr().add(i) as *mut __m256i,
-            _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(t0, t2), fix),
-        );
-        _mm256_storeu_si256(
-            p1.as_mut_ptr().add(i) as *mut __m256i,
-            _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(t0, t2), fix),
-        );
-        _mm256_storeu_si256(
-            p2.as_mut_ptr().add(i) as *mut __m256i,
-            _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi64(t1, t3), fix),
-        );
-        _mm256_storeu_si256(
-            p3.as_mut_ptr().add(i) as *mut __m256i,
-            _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi64(t1, t3), fix),
-        );
-        i += 32;
-    }
-    i
-}
-
-fn unshuffle4(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    let n = src.len();
-    let count = n / 4;
-    let p0 = &src[0..count];
-    let p1 = &src[count..2 * count];
-    let p2 = &src[2 * count..3 * count];
-    let p3 = &src[3 * count..4 * count];
-    #[cfg(target_arch = "x86_64")]
-    let mut i = if is_x86_feature_detected!("avx2") {
-        unsafe { unshuffle4_avx2(p0, p1, p2, p3, dst) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut i = 0;
-    while i < count {
-        dst[4 * i] = p0[i];
-        dst[4 * i + 1] = p1[i];
-        dst[4 * i + 2] = p2[i];
-        dst[4 * i + 3] = p3[i];
-        i += 1;
-    }
-    if count * 4 < n {
-        dst[count * 4..].copy_from_slice(&src[count * 4..]);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unshuffle4_avx2(
-    p0: &[u8],
-    p1: &[u8],
-    p2: &[u8],
-    p3: &[u8],
-    dst: &mut [u8],
-) -> usize {
-    use std::arch::x86_64::*;
-    let count = p0.len();
-    let mut i = 0usize;
-    while i + 32 <= count {
-        let b0 = _mm256_loadu_si256(p0.as_ptr().add(i) as *const __m256i);
-        let b1 = _mm256_loadu_si256(p1.as_ptr().add(i) as *const __m256i);
-        let b2 = _mm256_loadu_si256(p2.as_ptr().add(i) as *const __m256i);
-        let b3 = _mm256_loadu_si256(p3.as_ptr().add(i) as *const __m256i);
-        let a0 = _mm256_unpacklo_epi8(b0, b1);
-        let a1 = _mm256_unpackhi_epi8(b0, b1);
-        let a2 = _mm256_unpacklo_epi8(b2, b3);
-        let a3 = _mm256_unpackhi_epi8(b2, b3);
-        let c0 = _mm256_unpacklo_epi16(a0, a2);
-        let c1 = _mm256_unpackhi_epi16(a0, a2);
-        let c2 = _mm256_unpacklo_epi16(a1, a3);
-        let c3 = _mm256_unpackhi_epi16(a1, a3);
-        _mm256_storeu_si256(
-            dst.as_mut_ptr().add(4 * i) as *mut __m256i,
-            _mm256_permute2x128_si256(c0, c1, 0x20),
-        );
-        _mm256_storeu_si256(
-            dst.as_mut_ptr().add(4 * i + 32) as *mut __m256i,
-            _mm256_permute2x128_si256(c2, c3, 0x20),
-        );
-        _mm256_storeu_si256(
-            dst.as_mut_ptr().add(4 * i + 64) as *mut __m256i,
-            _mm256_permute2x128_si256(c0, c1, 0x31),
-        );
-        _mm256_storeu_si256(
-            dst.as_mut_ptr().add(4 * i + 96) as *mut __m256i,
-            _mm256_permute2x128_si256(c2, c3, 0x31),
-        );
-        i += 32;
-    }
-    i
-}
-
-fn shuffle8(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    let n = src.len();
-    let count = n / 8;
-    let (p0, r) = dst.split_at_mut(count);
-    let (p1, r) = r.split_at_mut(count);
-    let (p2, r) = r.split_at_mut(count);
-    let (p3, r) = r.split_at_mut(count);
-    let (p4, r) = r.split_at_mut(count);
-    let (p5, r) = r.split_at_mut(count);
-    let (p6, r) = r.split_at_mut(count);
-    let (p7, tail) = r.split_at_mut(count);
-    let mut planes = [p0, p1, p2, p3, p4, p5, p6, p7];
-    #[cfg(target_arch = "x86_64")]
-    let mut i = if is_x86_feature_detected!("avx2") {
-        unsafe { shuffle8_avx2(src, &mut planes) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut i = 0;
-    while i < count {
-        let base = 8 * i;
-        for j in 0..8 {
-            planes[j][i] = src[base + j];
+    let count = n / stride;
+    match stride {
+        2 => {
+            let (p0, rest) = dst.split_at_mut(count);
+            let p1 = &mut rest[..count];
+            for (i, c) in src.chunks_exact(2).enumerate() {
+                p0[i] = c[0];
+                p1[i] = c[1];
+            }
         }
-        i += 1;
+        4 => {
+            let (p0, r) = dst.split_at_mut(count);
+            let (p1, r) = r.split_at_mut(count);
+            let (p2, r) = r.split_at_mut(count);
+            let p3 = &mut r[..count];
+            for (i, c) in src.chunks_exact(4).enumerate() {
+                p0[i] = c[0];
+                p1[i] = c[1];
+                p2[i] = c[2];
+                p3[i] = c[3];
+            }
+        }
+        8 => {
+            let (p0, r) = dst.split_at_mut(count);
+            let (p1, r) = r.split_at_mut(count);
+            let (p2, r) = r.split_at_mut(count);
+            let (p3, r) = r.split_at_mut(count);
+            let (p4, r) = r.split_at_mut(count);
+            let (p5, r) = r.split_at_mut(count);
+            let (p6, r) = r.split_at_mut(count);
+            let p7 = &mut r[..count];
+            for (i, c) in src.chunks_exact(8).enumerate() {
+                p0[i] = c[0];
+                p1[i] = c[1];
+                p2[i] = c[2];
+                p3[i] = c[3];
+                p4[i] = c[4];
+                p5[i] = c[5];
+                p6[i] = c[6];
+                p7[i] = c[7];
+            }
+        }
+        _ => unreachable!(),
     }
-    if !tail.is_empty() {
-        tail.copy_from_slice(&src[count * 8..]);
+    if count * stride < n {
+        dst[count * stride..].copy_from_slice(&src[count * stride..]);
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn shuffle8_avx2(src: &[u8], planes: &mut [&mut [u8]; 8]) -> usize {
-    use std::arch::x86_64::*;
-    let count = planes[0].len();
-    let mask = _mm256_setr_epi8(
-        0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
-        0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
-    );
-    let mut i = 0usize;
-    while i + 16 <= count {
-        let v0 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(8 * i) as *const __m256i),
-            mask,
-        );
-        let v1 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(8 * i + 32) as *const __m256i),
-            mask,
-        );
-        let v2 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(8 * i + 64) as *const __m256i),
-            mask,
-        );
-        let v3 = _mm256_shuffle_epi8(
-            _mm256_loadu_si256(src.as_ptr().add(8 * i + 96) as *const __m256i),
-            mask,
-        );
-        let a0 = _mm256_permute2x128_si256(v0, v2, 0x20);
-        let a1 = _mm256_permute2x128_si256(v0, v2, 0x31);
-        let a2 = _mm256_permute2x128_si256(v1, v3, 0x20);
-        let a3 = _mm256_permute2x128_si256(v1, v3, 0x31);
-        let b0 = _mm256_unpacklo_epi16(a0, a1);
-        let b1 = _mm256_unpackhi_epi16(a0, a1);
-        let b2 = _mm256_unpacklo_epi16(a2, a3);
-        let b3 = _mm256_unpackhi_epi16(a2, a3);
-        let q0 = _mm256_permute4x64_epi64(_mm256_unpacklo_epi32(b0, b2), 0b11_01_10_00);
-        let q1 = _mm256_permute4x64_epi64(_mm256_unpackhi_epi32(b0, b2), 0b11_01_10_00);
-        let q2 = _mm256_permute4x64_epi64(_mm256_unpacklo_epi32(b1, b3), 0b11_01_10_00);
-        let q3 = _mm256_permute4x64_epi64(_mm256_unpackhi_epi32(b1, b3), 0b11_01_10_00);
-        _mm_storeu_si128(planes[0].as_mut_ptr().add(i) as *mut __m128i, _mm256_castsi256_si128(q0));
-        _mm_storeu_si128(planes[1].as_mut_ptr().add(i) as *mut __m128i, _mm256_extracti128_si256(q0, 1));
-        _mm_storeu_si128(planes[2].as_mut_ptr().add(i) as *mut __m128i, _mm256_castsi256_si128(q1));
-        _mm_storeu_si128(planes[3].as_mut_ptr().add(i) as *mut __m128i, _mm256_extracti128_si256(q1, 1));
-        _mm_storeu_si128(planes[4].as_mut_ptr().add(i) as *mut __m128i, _mm256_castsi256_si128(q2));
-        _mm_storeu_si128(planes[5].as_mut_ptr().add(i) as *mut __m128i, _mm256_extracti128_si256(q2, 1));
-        _mm_storeu_si128(planes[6].as_mut_ptr().add(i) as *mut __m128i, _mm256_castsi256_si128(q3));
-        _mm_storeu_si128(planes[7].as_mut_ptr().add(i) as *mut __m128i, _mm256_extracti128_si256(q3, 1));
-        i += 16;
-    }
-    i
-}
-
-fn unshuffle8(src: &[u8], dst: &mut [u8]) {
+fn unshuffle_block(src: &[u8], dst: &mut [u8], stride: usize) {
     debug_assert_eq!(src.len(), dst.len());
     let n = src.len();
-    let count = n / 8;
-    let planes: [&[u8]; 8] = [
-        &src[0..count],
-        &src[count..2 * count],
-        &src[2 * count..3 * count],
-        &src[3 * count..4 * count],
-        &src[4 * count..5 * count],
-        &src[5 * count..6 * count],
-        &src[6 * count..7 * count],
-        &src[7 * count..8 * count],
-    ];
-    #[cfg(target_arch = "x86_64")]
-    let mut i = if is_x86_feature_detected!("avx2") {
-        unsafe { unshuffle8_avx2(&planes, dst) }
-    } else {
-        0
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let mut i = 0;
-    while i < count {
-        let base = 8 * i;
-        for j in 0..8 {
-            dst[base + j] = planes[j][i];
+    let count = n / stride;
+    match stride {
+        2 => {
+            let (p0, p1) = (&src[..count], &src[count..2 * count]);
+            for (i, d) in dst.chunks_exact_mut(2).enumerate() {
+                d[0] = p0[i];
+                d[1] = p1[i];
+            }
         }
-        i += 1;
-    }
-    if count * 8 < n {
-        dst[count * 8..].copy_from_slice(&src[count * 8..]);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn unshuffle8_avx2(planes: &[&[u8]; 8], dst: &mut [u8]) -> usize {
-    use std::arch::x86_64::*;
-    let count = planes[0].len();
-    let mut i = 0usize;
-    while i + 32 <= count {
-        let b0 = _mm256_loadu_si256(planes[0].as_ptr().add(i) as *const __m256i);
-        let b1 = _mm256_loadu_si256(planes[1].as_ptr().add(i) as *const __m256i);
-        let b2 = _mm256_loadu_si256(planes[2].as_ptr().add(i) as *const __m256i);
-        let b3 = _mm256_loadu_si256(planes[3].as_ptr().add(i) as *const __m256i);
-        let b4 = _mm256_loadu_si256(planes[4].as_ptr().add(i) as *const __m256i);
-        let b5 = _mm256_loadu_si256(planes[5].as_ptr().add(i) as *const __m256i);
-        let b6 = _mm256_loadu_si256(planes[6].as_ptr().add(i) as *const __m256i);
-        let b7 = _mm256_loadu_si256(planes[7].as_ptr().add(i) as *const __m256i);
-        let w01_lo = _mm256_unpacklo_epi8(b0, b1);
-        let w01_hi = _mm256_unpackhi_epi8(b0, b1);
-        let w23_lo = _mm256_unpacklo_epi8(b2, b3);
-        let w23_hi = _mm256_unpackhi_epi8(b2, b3);
-        let w45_lo = _mm256_unpacklo_epi8(b4, b5);
-        let w45_hi = _mm256_unpackhi_epi8(b4, b5);
-        let w67_lo = _mm256_unpacklo_epi8(b6, b7);
-        let w67_hi = _mm256_unpackhi_epi8(b6, b7);
-        let pairs = [
-            (
-                _mm256_unpacklo_epi16(w01_lo, w23_lo),
-                _mm256_unpacklo_epi16(w45_lo, w67_lo),
-                0,
-            ),
-            (
-                _mm256_unpackhi_epi16(w01_lo, w23_lo),
-                _mm256_unpackhi_epi16(w45_lo, w67_lo),
-                32,
-            ),
-            (
-                _mm256_unpacklo_epi16(w01_hi, w23_hi),
-                _mm256_unpacklo_epi16(w45_hi, w67_hi),
-                64,
-            ),
-            (
-                _mm256_unpackhi_epi16(w01_hi, w23_hi),
-                _mm256_unpackhi_epi16(w45_hi, w67_hi),
-                96,
-            ),
-        ];
-        for (lo, hi, off_lo) in pairs {
-            let q0 = _mm256_unpacklo_epi32(lo, hi);
-            let q1 = _mm256_unpackhi_epi32(lo, hi);
-            _mm256_storeu_si256(
-                dst.as_mut_ptr().add(8 * i + off_lo) as *mut __m256i,
-                _mm256_permute2x128_si256(q0, q1, 0x20),
+        4 => {
+            let (p0, p1, p2, p3) = (
+                &src[0..count],
+                &src[count..2 * count],
+                &src[2 * count..3 * count],
+                &src[3 * count..4 * count],
             );
-            _mm256_storeu_si256(
-                dst.as_mut_ptr().add(8 * i + 128 + off_lo) as *mut __m256i,
-                _mm256_permute2x128_si256(q0, q1, 0x31),
-            );
+            for (i, d) in dst.chunks_exact_mut(4).enumerate() {
+                d[0] = p0[i];
+                d[1] = p1[i];
+                d[2] = p2[i];
+                d[3] = p3[i];
+            }
         }
-        i += 32;
+        8 => {
+            let p = [
+                &src[0..count],
+                &src[count..2 * count],
+                &src[2 * count..3 * count],
+                &src[3 * count..4 * count],
+                &src[4 * count..5 * count],
+                &src[5 * count..6 * count],
+                &src[6 * count..7 * count],
+                &src[7 * count..8 * count],
+            ];
+            for (i, d) in dst.chunks_exact_mut(8).enumerate() {
+                d[0] = p[0][i];
+                d[1] = p[1][i];
+                d[2] = p[2][i];
+                d[3] = p[3][i];
+                d[4] = p[4][i];
+                d[5] = p[5][i];
+                d[6] = p[6][i];
+                d[7] = p[7][i];
+            }
+        }
+        _ => unreachable!(),
     }
-    i
+    if count * stride < n {
+        dst[count * stride..].copy_from_slice(&src[count * stride..]);
+    }
+}
+
+fn shuffle_tiled(src: &[u8], dst: &mut [u8], stride: usize) {
+    for (s, d) in src
+        .chunks(SHUFFLE_TILE_BYTES)
+        .zip(dst.chunks_mut(SHUFFLE_TILE_BYTES))
+    {
+        shuffle_block(s, d, stride);
+    }
+}
+
+fn unshuffle_tiled_in_place(buf: &mut [u8], scratch: &mut [u8], stride: usize) {
+    debug_assert!(scratch.len() >= buf.len().min(SHUFFLE_TILE_BYTES));
+    for tile in buf.chunks_mut(SHUFFLE_TILE_BYTES) {
+        let len = tile.len();
+        unshuffle_block(tile, &mut scratch[..len], stride);
+        tile.copy_from_slice(&scratch[..len]);
+    }
+}
+
+/// Cheap single-pass screen over a sample: returns `(maybe_incompressible, stride_mask)` where
+/// bits 0/1/2 mark strides 2/4/8 that show strong byte-plane correlation (UTF-16, RGBA, floats,
+/// pointer tables) so plain frames skip extra shuffle probes.
+fn screen_sample(sample: &[u8]) -> (bool, u8) {
+    let n = sample.len();
+    if n < 256 {
+        return (false, 0);
+    }
+    let mut eq1 = 0u32;
+    let mut eq2 = 0u32;
+    let mut eq4 = 0u32;
+    let mut eq8 = 0u32;
+    let mut lane_zero = [0u32; 8];
+    let mut seen = [0u64; 4];
+    for (i, &b) in sample.iter().enumerate() {
+        seen[(b >> 6) as usize] |= 1u64 << (b & 63);
+        if b == 0 {
+            lane_zero[i & 7] += 1;
+        }
+        if i >= 8 {
+            eq1 += (b == sample[i - 1]) as u32;
+            eq2 += (b == sample[i - 2]) as u32;
+            eq4 += (b == sample[i - 4]) as u32;
+            eq8 += (b == sample[i - 8]) as u32;
+        }
+    }
+    let total = (n - 8) as u32;
+    let per_lane = (n / 8) as u32;
+    let even_z = lane_zero[0] + lane_zero[2] + lane_zero[4] + lane_zero[6];
+    let odd_z = lane_zero[1] + lane_zero[3] + lane_zero[5] + lane_zero[7];
+    let z4_max = (0..4).map(|k| lane_zero[k] + lane_zero[k + 4]).max().unwrap();
+    let z4_min = (0..4).map(|k| lane_zero[k] + lane_zero[k + 4]).min().unwrap();
+    let z8_max = *lane_zero.iter().max().unwrap();
+    let z8_min = *lane_zero.iter().min().unwrap();
+
+    let mut mask = 0u8;
+    if (eq2 > total / 8 && eq2 > eq1.saturating_mul(135) / 100)
+        || even_z.abs_diff(odd_z) > (per_lane * 3) / 2
+    {
+        mask |= 1;
+    }
+    if (eq4 > total / 6 && eq4 > eq1.saturating_mul(140) / 100)
+        || z4_max.saturating_sub(z4_min) > per_lane
+    {
+        mask |= 2;
+    }
+    if (eq8 > total / 6 && eq8 > eq1.saturating_mul(140) / 100)
+        || z8_max.saturating_sub(z8_min) > (per_lane * 3) / 5
+    {
+        mask |= 4;
+    }
+    let distinct: u32 = seen.iter().map(|w| w.count_ones()).sum();
+    let maybe_incomp = distinct >= 240 && eq1 < total / 32 && mask == 0;
+    (maybe_incomp, mask)
 }
 
 /// Validates `page_mask` for `raw_len` and returns `(nonzero_len, has_zero_pages)`.
@@ -1077,8 +911,9 @@ fn resolve_page_mask(raw_len: usize, page_mask: u64) -> Option<(usize, bool)> {
     }
 }
 
-struct ChunkCompressor {
+struct FrameCompressor {
     cctx: zstd::zstd_safe::CCtx<'static>,
+    probe_cctx: zstd::zstd_safe::CCtx<'static>,
     packed: Vec<u8>,
     xf_buf: Vec<u8>,
     comp_buf: Vec<u8>,
@@ -1087,29 +922,40 @@ struct ChunkCompressor {
     probe_out: Vec<u8>,
 }
 
-impl ChunkCompressor {
-    fn new() -> Self {
+impl FrameCompressor {
+    fn new(effort: CryoEffort) -> Self {
         let mut cctx = zstd::zstd_safe::CCtx::create();
-        let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(ZSTD_LEVEL));
+        let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(
+            effort.zstd_level(),
+        ));
         let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(ZSTD_WINDOW_LOG));
+        if effort == CryoEffort::Fast {
+            let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::HashLog(16));
+            let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::ChainLog(15));
+        }
         let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(false));
         let _ = cctx.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false));
+
+        let mut probe_cctx = zstd::zstd_safe::CCtx::create();
+        let _ = probe_cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(1));
+        let _ = probe_cctx.set_parameter(zstd::zstd_safe::CParameter::WindowLog(13));
+        let _ = probe_cctx.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(false));
+        let _ = probe_cctx.set_parameter(zstd::zstd_safe::CParameter::ContentSizeFlag(false));
+
         Self {
             cctx,
-            packed: Vec::with_capacity(CHUNK_BYTES),
-            xf_buf: vec![0u8; CHUNK_BYTES],
-            comp_buf: vec![0u8; zstd::zstd_safe::compress_bound(CHUNK_BYTES)],
+            probe_cctx,
+            packed: Vec::new(),
+            xf_buf: Vec::new(),
+            comp_buf: Vec::new(),
             probe_sample: [0u8; 8192],
             probe_xf: [0u8; 8192],
             probe_out: vec![0u8; zstd::zstd_safe::compress_bound(8192)],
         }
     }
 
-    fn probe_encoding(&mut self, data: &[u8]) -> ChunkEncoding {
+    fn probe_sample_slice(&mut self, data: &[u8]) -> usize {
         let n = data.len();
-        if n < 2048 {
-            return ChunkEncoding::Zstd;
-        }
         let slen = if n >= 64 * 1024 {
             8192usize
         } else if n >= 32 * 1024 {
@@ -1119,133 +965,134 @@ impl ChunkCompressor {
         } else {
             n & !7
         };
-        let s: &[u8] = if n < 8192 {
-            &data[..slen]
+        if n < 8192 {
+            self.probe_sample[..slen].copy_from_slice(&data[..slen]);
         } else {
             let blocks = 16usize;
             let bsz = slen / blocks;
             let stride = (n - bsz) / (blocks - 1);
             for k in 0..blocks {
                 let off = (k * stride) & !7;
-                self.probe_sample[k * bsz..(k + 1) * bsz]
-                    .copy_from_slice(&data[off..off + bsz]);
-            }
-            &self.probe_sample[..slen]
-        };
-
-        let mut bs = [[0u64; 4]; 8];
-        let mut zc = [0u16; 8];
-        for w in s.chunks_exact(8) {
-            for j in 0..8 {
-                let b = w[j];
-                if b == 0 {
-                    zc[j] += 1;
-                }
-                bs[j][(b >> 6) as usize] |= 1u64 << (b & 63);
+                self.probe_sample[k * bsz..(k + 1) * bsz].copy_from_slice(&data[off..off + bsz]);
             }
         }
-        let pop4 = |m: [u64; 4]| {
-            m[0].count_ones() + m[1].count_ones() + m[2].count_ones() + m[3].count_ones()
-        };
-        let or4 = |a: [u64; 4], b: [u64; 4]| [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]];
+        slen
+    }
 
-        let mut min8 = 256u32;
-        let mut max8 = 0u32;
-        for b in &bs {
-            let d = pop4(*b);
-            min8 = min8.min(d);
-            max8 = max8.max(d);
-        }
-        let b4 = [
-            or4(bs[0], bs[4]),
-            or4(bs[1], bs[5]),
-            or4(bs[2], bs[6]),
-            or4(bs[3], bs[7]),
-        ];
-        let d4 = [pop4(b4[0]), pop4(b4[1]), pop4(b4[2]), pop4(b4[3])];
-        let min4 = *d4.iter().min().unwrap();
-        let max4 = *d4.iter().max().unwrap();
-        let b2 = [or4(b4[0], b4[2]), or4(b4[1], b4[3])];
-        let d2_0 = pop4(b2[0]);
-        let d2_1 = pop4(b2[1]);
-        let union_all = pop4(or4(b2[0], b2[1]));
-
-        let lane_len = (slen / 8) as u32;
-        let min_rand = (lane_len * 3 / 5).min(190);
-        if union_all >= 248 && min8 >= min_rand {
-            if let Ok(sz) = self.cctx.compress2(&mut self.probe_out, s) {
-                if sz >= slen * 98 / 100 {
-                    return ChunkEncoding::Raw;
-                }
-            }
-        }
-
-        let z_even = zc[0] + zc[2] + zc[4] + zc[6];
-        let z_odd = zc[1] + zc[3] + zc[5] + zc[7];
-        let z4 = [zc[0] + zc[4], zc[1] + zc[5], zc[2] + zc[6], zc[3] + zc[7]];
-        let z4_spread = (*z4.iter().max().unwrap() - *z4.iter().min().unwrap()) as usize;
-        let z8_spread = (*zc.iter().max().unwrap() - *zc.iter().min().unwrap()) as usize;
-
-        let asym2 = d2_0.abs_diff(d2_1) >= 24 || z_even.abs_diff(z_odd) as usize > slen / 16;
-        let asym4 = (max4 - min4) >= 24 || z4_spread > slen / 32;
-        let asym8 = (max8 - min8) >= 28 || z8_spread > slen / 48;
-        if !(asym2 || asym4 || asym8) {
+    fn probe_encoding(&mut self, data: &[u8]) -> ChunkEncoding {
+        let n = data.len();
+        if n < 2048 {
             return ChunkEncoding::Zstd;
         }
-
+        let slen = self.probe_sample_slice(data);
+        if slen < 256 {
+            return ChunkEncoding::Zstd;
+        }
+        let (maybe_incomp, cand_mask) = screen_sample(&self.probe_sample[..slen]);
+        if !maybe_incomp && cand_mask == 0 {
+            return ChunkEncoding::Zstd;
+        }
         let base_sz = self
-            .cctx
-            .compress2(&mut self.probe_out, s)
+            .probe_cctx
+            .compress2(&mut self.probe_out, &self.probe_sample[..slen])
             .unwrap_or(slen)
             .min(slen);
-        let thresh = base_sz * 97 / 100;
         let mut best_enc = ChunkEncoding::Zstd;
         let mut best_sz = base_sz;
 
-        if asym2 {
-            shuffle2(s, &mut self.probe_xf[..slen]);
-            if let Ok(sz) = self
-                .cctx
-                .compress2(&mut self.probe_out, &self.probe_xf[..slen])
-            {
-                if sz < thresh && sz < best_sz {
-                    best_sz = sz;
-                    best_enc = ChunkEncoding::ZstdShuffle2;
+        if cand_mask != 0 {
+            let thresh = base_sz * 95 / 100;
+            for (bit, stride, enc) in [
+                (1u8, 2usize, ChunkEncoding::ZstdShuffle2),
+                (2u8, 4usize, ChunkEncoding::ZstdShuffle4),
+                (4u8, 8usize, ChunkEncoding::ZstdShuffle8),
+            ] {
+                if (cand_mask & bit) == 0 {
+                    continue;
+                }
+                shuffle_block(&self.probe_sample[..slen], &mut self.probe_xf[..slen], stride);
+                if let Ok(sz) = self
+                    .probe_cctx
+                    .compress2(&mut self.probe_out, &self.probe_xf[..slen])
+                {
+                    if sz < thresh && sz < best_sz {
+                        best_sz = sz;
+                        best_enc = enc;
+                    }
                 }
             }
         }
-        if asym4 {
-            shuffle4(s, &mut self.probe_xf[..slen]);
-            if let Ok(sz) = self
-                .cctx
-                .compress2(&mut self.probe_out, &self.probe_xf[..slen])
-            {
-                if sz < thresh && sz < best_sz {
-                    best_sz = sz;
-                    best_enc = ChunkEncoding::ZstdShuffle4;
-                }
-            }
-        }
-        if asym8 {
-            shuffle8(s, &mut self.probe_xf[..slen]);
-            if let Ok(sz) = self
-                .cctx
-                .compress2(&mut self.probe_out, &self.probe_xf[..slen])
-            {
-                if sz < thresh && sz < best_sz {
-                    best_enc = ChunkEncoding::ZstdShuffle8;
-                }
-            }
+        if best_sz >= slen * 98 / 100 {
+            return ChunkEncoding::Raw;
         }
         best_enc
     }
 
-    /// Compresses `raw` using internal scratch buffers, returning `(encoding, page_mask, stored_slice)`.
-    fn compress<'a>(&'a mut self, raw: &'a [u8]) -> (ChunkEncoding, u64, &'a [u8]) {
+    fn is_small_run_worth_packing(&mut self, run_raw_len: usize, nz_data: &[u8]) -> bool {
+        if is_run_worth_decommitting(run_raw_len, nz_data.len()) || nz_data.len() < 2048 {
+            return true;
+        }
+        let slen = self.probe_sample_slice(nz_data);
+        if slen < 256 {
+            return true;
+        }
+        let (maybe_incomp, _) = screen_sample(&self.probe_sample[..slen]);
+        if !maybe_incomp {
+            return true;
+        }
+        let sz = self
+            .probe_cctx
+            .compress2(&mut self.probe_out, &self.probe_sample[..slen])
+            .unwrap_or(slen)
+            .min(slen);
+        let est_stored = (nz_data.len() as u128 * sz as u128 / slen as u128) as usize;
+        is_run_worth_decommitting(run_raw_len, est_stored)
+    }
+
+    /// Compresses a non-empty payload of already-stripped non-zero pages.
+    fn compress_payload<'a>(&'a mut self, payload: &'a [u8]) -> (ChunkEncoding, &'a [u8]) {
+        if payload.is_empty() {
+            return (ChunkEncoding::AllZero, &[]);
+        }
+        let pick = self.probe_encoding(payload);
+        if pick == ChunkEncoding::Raw {
+            return (ChunkEncoding::Raw, payload);
+        }
+        let nz_len = payload.len();
+        let bound = zstd::zstd_safe::compress_bound(nz_len);
+        if self.comp_buf.len() < bound {
+            self.comp_buf.resize(bound, 0);
+        }
+        if pick != ChunkEncoding::Zstd && self.xf_buf.len() < nz_len {
+            self.xf_buf.resize(nz_len, 0);
+        }
+        let codec_in: &[u8] = match pick {
+            ChunkEncoding::Zstd => payload,
+            ChunkEncoding::ZstdShuffle2 => {
+                shuffle_tiled(payload, &mut self.xf_buf[..nz_len], 2);
+                &self.xf_buf[..nz_len]
+            }
+            ChunkEncoding::ZstdShuffle4 => {
+                shuffle_tiled(payload, &mut self.xf_buf[..nz_len], 4);
+                &self.xf_buf[..nz_len]
+            }
+            ChunkEncoding::ZstdShuffle8 => {
+                shuffle_tiled(payload, &mut self.xf_buf[..nz_len], 8);
+                &self.xf_buf[..nz_len]
+            }
+            _ => payload,
+        };
+        match self.cctx.compress2(&mut self.comp_buf[..bound], codec_in) {
+            Ok(n) if n > 0 && n < nz_len => (pick, &self.comp_buf[..n]),
+            _ => (ChunkEncoding::Raw, payload),
+        }
+    }
+
+    /// Compresses a single raw chunk (unit API), stripping zero pages first.
+    fn compress_chunk<'a>(&'a mut self, raw: &'a [u8]) -> (ChunkEncoding, u64, &'a [u8]) {
         if raw.is_empty() {
             return (ChunkEncoding::AllZero, 0, &[]);
         }
-
         let (page_mask, use_packed) = if raw.len() <= CHUNK_BYTES && raw.len() % PAGE_SZ == 0 {
             let mut mask = 0u64;
             self.packed.clear();
@@ -1268,63 +1115,22 @@ impl ChunkCompressor {
             }
             (u64::MAX, false)
         };
-
-        let nz_len = if use_packed { self.packed.len() } else { raw.len() };
-        let pick = if use_packed {
-            // Avoid double-borrowing `self` by taking a temporary slice copy only via indices
-            let packed_ptr = self.packed.as_ptr();
-            let packed_slice = unsafe { std::slice::from_raw_parts(packed_ptr, nz_len) };
-            self.probe_encoding(packed_slice)
+        let (enc, out_ptr, out_len) = if use_packed {
+            let nz_len = self.packed.len();
+            let packed_slice = unsafe { std::slice::from_raw_parts(self.packed.as_ptr(), nz_len) };
+            let (enc, slice) = self.compress_payload(packed_slice);
+            (enc, slice.as_ptr(), slice.len())
         } else {
-            self.probe_encoding(raw)
+            let (enc, slice) = self.compress_payload(raw);
+            (enc, slice.as_ptr(), slice.len())
         };
-
-        if pick == ChunkEncoding::Raw {
-            let out_slice = if use_packed { &self.packed[..nz_len] } else { raw };
-            return (ChunkEncoding::Raw, page_mask, out_slice);
-        }
-
-        let bound = zstd::zstd_safe::compress_bound(nz_len);
-        if self.comp_buf.len() < bound {
-            self.comp_buf.resize(bound, 0);
-        }
-        if pick != ChunkEncoding::Zstd && self.xf_buf.len() < nz_len {
-            self.xf_buf.resize(nz_len, 0);
-        }
-
-        let comp_res = {
-            let src_slice: &[u8] = if use_packed { &self.packed[..nz_len] } else { raw };
-            let codec_in: &[u8] = match pick {
-                ChunkEncoding::Zstd => src_slice,
-                ChunkEncoding::ZstdShuffle2 => {
-                    shuffle2(src_slice, &mut self.xf_buf[..nz_len]);
-                    &self.xf_buf[..nz_len]
-                }
-                ChunkEncoding::ZstdShuffle4 => {
-                    shuffle4(src_slice, &mut self.xf_buf[..nz_len]);
-                    &self.xf_buf[..nz_len]
-                }
-                ChunkEncoding::ZstdShuffle8 => {
-                    shuffle8(src_slice, &mut self.xf_buf[..nz_len]);
-                    &self.xf_buf[..nz_len]
-                }
-                _ => src_slice,
-            };
-            self.cctx.compress2(&mut self.comp_buf[..bound], codec_in)
-        };
-
-        match comp_res {
-            Ok(n) if n > 0 && n < nz_len => (pick, page_mask, &self.comp_buf[..n]),
-            _ => {
-                let out_slice = if use_packed { &self.packed[..nz_len] } else { raw };
-                (ChunkEncoding::Raw, page_mask, out_slice)
-            }
-        }
+        let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        (enc, page_mask, slice)
     }
 }
 
 /// Decompresses `stored` (using `encoding`) into the `nz_len`-byte payload, inverting any
-/// byte-plane shuffle. Returns `Some(payload_slice)` pointing into `stored`, `dec`, or `unxf`.
+/// tiled byte-plane shuffle in-place inside `dec` via `tile_tmp`.
 fn decompress_payload<'a>(
     encoding: ChunkEncoding,
     stored: &'a [u8],
@@ -1332,7 +1138,7 @@ fn decompress_payload<'a>(
     dctx: &mut zstd::zstd_safe::DCtx<'static>,
     xpress_ws: &mut Vec<u8>,
     dec: &'a mut Vec<u8>,
-    unxf: &'a mut Vec<u8>,
+    tile_tmp: &mut Vec<u8>,
 ) -> Option<&'a [u8]> {
     match encoding {
         ChunkEncoding::AllZero => (nz_len == 0 && stored.is_empty()).then_some(&[][..]),
@@ -1376,31 +1182,19 @@ fn decompress_payload<'a>(
             if got != nz_len {
                 return None;
             }
-            match encoding {
-                ChunkEncoding::Zstd => Some(&dec[..nz_len]),
-                ChunkEncoding::ZstdShuffle2 => {
-                    if unxf.len() < nz_len {
-                        unxf.resize(nz_len, 0);
-                    }
-                    unshuffle2(&dec[..nz_len], &mut unxf[..nz_len]);
-                    Some(&unxf[..nz_len])
+            if let Some(stride) = match encoding {
+                ChunkEncoding::ZstdShuffle2 => Some(2),
+                ChunkEncoding::ZstdShuffle4 => Some(4),
+                ChunkEncoding::ZstdShuffle8 => Some(8),
+                _ => None,
+            } {
+                let need = nz_len.min(SHUFFLE_TILE_BYTES);
+                if tile_tmp.len() < need {
+                    tile_tmp.resize(need, 0);
                 }
-                ChunkEncoding::ZstdShuffle4 => {
-                    if unxf.len() < nz_len {
-                        unxf.resize(nz_len, 0);
-                    }
-                    unshuffle4(&dec[..nz_len], &mut unxf[..nz_len]);
-                    Some(&unxf[..nz_len])
-                }
-                ChunkEncoding::ZstdShuffle8 => {
-                    if unxf.len() < nz_len {
-                        unxf.resize(nz_len, 0);
-                    }
-                    unshuffle8(&dec[..nz_len], &mut unxf[..nz_len]);
-                    Some(&unxf[..nz_len])
-                }
-                _ => unreachable!(),
+                unshuffle_tiled_in_place(&mut dec[..nz_len], tile_tmp, stride);
             }
+            Some(&dec[..nz_len])
         }
     }
 }
@@ -1432,6 +1226,7 @@ fn scatter_masked_pages(page_mask: u64, payload: &[u8], dest: &mut [u8]) -> bool
 pub fn prepare_suspended_pid(
     pid: u32,
     scope: CryoScope,
+    effort: CryoEffort,
     budget_rem: usize,
     should_abort: &(dyn Fn() -> bool + Sync),
 ) -> Option<PreparedCryoImage> {
@@ -1563,37 +1358,60 @@ pub fn prepare_suspended_pid(
             CloseHandle(hproc);
             return None;
         }
+        candidate_runs.sort_unstable_by_key(|&(va, _)| va);
 
-        // Flatten all runs into 256 KiB chunk work items so large runs parallelize across workers.
-        let mut chunk_specs: Vec<(usize, usize, usize)> = Vec::new();
-        let mut run_chunk_ranges: Vec<(usize, usize)> = Vec::with_capacity(candidate_runs.len());
+        let mut work_groups: Vec<WorkGroup> = Vec::new();
+        let mut large_expected_slices: Vec<usize> = vec![0; candidate_runs.len()];
+        let mut small_acc: Vec<(usize, usize, usize)> = Vec::new();
+        let mut small_bytes = 0usize;
         let mut candidate_bytes = 0usize;
         for (ri, &(r_va, r_len)) in candidate_runs.iter().enumerate() {
             candidate_bytes = candidate_bytes.saturating_add(r_len);
-            let start_ci = chunk_specs.len();
-            let mut off = 0usize;
-            while off < r_len {
-                let csz = (r_len - off).min(CHUNK_BYTES);
-                chunk_specs.push((ri, r_va + off, csz));
-                off += csz;
+            if r_len >= MAX_FRAME_BYTES {
+                if !small_acc.is_empty() {
+                    work_groups.push(WorkGroup::SmallBatch(std::mem::take(&mut small_acc)));
+                    small_bytes = 0;
+                }
+                let mut off = 0usize;
+                let mut slices = 0usize;
+                while off < r_len {
+                    let slen = (r_len - off).min(MAX_FRAME_BYTES);
+                    work_groups.push(WorkGroup::LargeSlice {
+                        run_idx: ri,
+                        va: r_va + off,
+                        len: slen,
+                    });
+                    off += slen;
+                    slices += 1;
+                }
+                large_expected_slices[ri] = slices;
+            } else {
+                if !small_acc.is_empty() && small_bytes + r_len > MAX_FRAME_BYTES {
+                    work_groups.push(WorkGroup::SmallBatch(std::mem::take(&mut small_acc)));
+                    small_bytes = 0;
+                }
+                small_acc.push((ri, r_va, r_len));
+                small_bytes += r_len;
             }
-            run_chunk_ranges.push((start_ci, chunk_specs.len()));
+        }
+        if !small_acc.is_empty() {
+            work_groups.push(WorkGroup::SmallBatch(small_acc));
         }
 
-        let threads = compress_thread_count().min(chunk_specs.len());
+        let threads = compress_thread_count().min(work_groups.len());
         let arenas: Vec<std::sync::Mutex<Option<ScratchArena>>> =
             (0..threads).map(|_| std::sync::Mutex::new(None)).collect();
-        let worker_outputs: Vec<std::sync::Mutex<Vec<(usize, PreparedChunk)>>> =
+        let worker_outputs: Vec<std::sync::Mutex<Vec<(usize, WorkResult)>>> =
             (0..threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-        let run_failed: Vec<std::sync::atomic::AtomicBool> = (0..candidate_runs.len())
-            .map(|_| std::sync::atomic::AtomicBool::new(false))
+        let run_failed: Vec<AtomicBool> = (0..candidate_runs.len())
+            .map(|_| AtomicBool::new(false))
             .collect();
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let next_idx = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
         let h_raw = hproc as usize;
 
         compress_pool().scope(|s| {
-            let specs_ref = &chunk_specs;
+            let groups_ref = &work_groups;
             let next_ref = &next_idx;
             let abort_ref = &aborted;
             let failed_ref = &run_failed;
@@ -1603,60 +1421,171 @@ pub fn prepare_suspended_pid(
                 s.spawn(move |_| {
                     let h = h_raw as HANDLE;
                     let Some(mut arena) = ScratchArena::new(candidate_bytes) else {
-                        abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        abort_ref.store(true, Ordering::Relaxed);
                         return;
                     };
-                    let mut raw_buf = vec![0u8; CHUNK_BYTES];
-                    let mut comp = ChunkCompressor::new();
-                    let mut local_out: Vec<(usize, PreparedChunk)> = Vec::new();
-                    loop {
-                        if abort_ref.load(std::sync::atomic::Ordering::Relaxed) || should_abort() {
-                            abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                            break;
+                    let mut packed_buf: Vec<u8> = Vec::with_capacity(MAX_FRAME_BYTES);
+                    let mut comp = FrameCompressor::new(effort);
+                    let mut local_out: Vec<(usize, WorkResult)> = Vec::new();
+
+                    let read_and_strip = |va: usize,
+                                          len: usize,
+                                          orig_run_idx: usize,
+                                          packed: &mut Vec<u8>,
+                                          spans: &mut Vec<PreparedSpan>|
+                     -> bool {
+                        if len == 0 {
+                            return true;
                         }
-                        let ci = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if ci >= specs_ref.len() {
-                            break;
-                        }
-                        let (ri, cva, csz) = specs_ref[ci];
-                        if failed_ref[ri].load(std::sync::atomic::Ordering::Relaxed) {
-                            continue;
-                        }
+                        let start = packed.len();
+                        packed.reserve(len);
                         let mut got = 0usize;
                         if ReadProcessMemory(
                             h,
-                            cva as *const c_void,
-                            raw_buf.as_mut_ptr() as *mut c_void,
-                            csz,
+                            va as *const c_void,
+                            packed.as_mut_ptr().add(start) as *mut c_void,
+                            len,
                             &mut got,
                         ) == 0
-                            || got != csz
+                            || got != len
                         {
-                            failed_ref[ri].store(true, std::sync::atomic::Ordering::Relaxed);
-                            continue;
+                            return false;
                         }
-                        let (enc, page_mask, stored) = comp.compress(&raw_buf[..csz]);
-                        let (arena_off, stored_len) = if enc == ChunkEncoding::AllZero {
-                            (0, 0)
-                        } else {
-                            let Some(at) = arena.push(stored) else {
-                                failed_ref[ri].store(true, std::sync::atomic::Ordering::Relaxed);
-                                continue;
-                            };
-                            (at, stored.len())
-                        };
-                        local_out.push((
-                            ci,
-                            PreparedChunk {
-                                va: cva,
-                                raw_len: csz,
-                                page_mask,
-                                encoding: enc,
-                                worker,
-                                arena_off,
-                                stored_len,
-                            },
-                        ));
+                        packed.set_len(start + len);
+                        let mut write_pos = start;
+                        let mut off = 0usize;
+                        while off < len {
+                            let csz = (len - off).min(CHUNK_BYTES);
+                            let mut mask = 0u64;
+                            let np = csz / PAGE_SZ;
+                            for p in 0..np {
+                                let src = start + off + p * PAGE_SZ;
+                                if !is_page_all_zero(&packed[src..src + PAGE_SZ]) {
+                                    mask |= 1u64 << p;
+                                    if write_pos != src {
+                                        packed.copy_within(src..src + PAGE_SZ, write_pos);
+                                    }
+                                    write_pos += PAGE_SZ;
+                                }
+                            }
+                            if mask != 0 {
+                                spans.push(PreparedSpan {
+                                    va: va + off,
+                                    raw_len: csz,
+                                    page_mask: mask,
+                                    orig_run_idx,
+                                });
+                            }
+                            off += csz;
+                        }
+                        packed.truncate(write_pos);
+                        true
+                    };
+
+                    loop {
+                        if abort_ref.load(Ordering::Relaxed) || should_abort() {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        let gi = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if gi >= groups_ref.len() {
+                            break;
+                        }
+                        packed_buf.clear();
+                        match &groups_ref[gi] {
+                            WorkGroup::LargeSlice { run_idx, va, len } => {
+                                let ri = *run_idx;
+                                if failed_ref[ri].load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let mut spans = Vec::new();
+                                if !read_and_strip(
+                                    *va,
+                                    *len,
+                                    ri,
+                                    &mut packed_buf,
+                                    &mut spans,
+                                ) {
+                                    failed_ref[ri].store(true, Ordering::Relaxed);
+                                    continue;
+                                }
+                                let frame = if packed_buf.is_empty() {
+                                    None
+                                } else {
+                                    let (enc, stored) = comp.compress_payload(&packed_buf);
+                                    let Some(arena_off) = arena.push(stored) else {
+                                        failed_ref[ri].store(true, Ordering::Relaxed);
+                                        continue;
+                                    };
+                                    Some(PreparedFrame {
+                                        raw_len: packed_buf.len(),
+                                        encoding: enc,
+                                        worker,
+                                        arena_off,
+                                        stored_len: stored.len(),
+                                        spans,
+                                    })
+                                };
+                                local_out.push((
+                                    gi,
+                                    WorkResult::LargeSlice { run_idx: ri, frame },
+                                ));
+                            }
+                            WorkGroup::SmallBatch(batch) => {
+                                let mut spans = Vec::new();
+                                let mut accepted_runs = Vec::with_capacity(batch.len());
+                                let mut accepted_raw = 0usize;
+                                for &(ri, r_va, r_len) in batch {
+                                    let p_mark = packed_buf.len();
+                                    let s_mark = spans.len();
+                                    if !read_and_strip(
+                                        r_va,
+                                        r_len,
+                                        ri,
+                                        &mut packed_buf,
+                                        &mut spans,
+                                    ) || !comp.is_small_run_worth_packing(
+                                        r_len,
+                                        &packed_buf[p_mark..],
+                                    ) {
+                                        packed_buf.truncate(p_mark);
+                                        spans.truncate(s_mark);
+                                        continue;
+                                    }
+                                    accepted_runs.push(ri);
+                                    accepted_raw = accepted_raw.saturating_add(r_len);
+                                }
+                                if accepted_runs.is_empty() {
+                                    continue;
+                                }
+                                let frame = if packed_buf.is_empty() {
+                                    None
+                                } else {
+                                    let (enc, stored) = comp.compress_payload(&packed_buf);
+                                    if !is_run_worth_decommitting(accepted_raw, stored.len()) {
+                                        continue;
+                                    }
+                                    let Some(arena_off) = arena.push(stored) else {
+                                        continue;
+                                    };
+                                    Some(PreparedFrame {
+                                        raw_len: packed_buf.len(),
+                                        encoding: enc,
+                                        worker,
+                                        arena_off,
+                                        stored_len: stored.len(),
+                                        spans,
+                                    })
+                                };
+                                local_out.push((
+                                    gi,
+                                    WorkResult::SmallBatch {
+                                        accepted_runs,
+                                        frame,
+                                    },
+                                ));
+                            }
+                        }
                     }
                     *arenas_ref[worker].lock().unwrap_or_else(|e| e.into_inner()) = Some(arena);
                     *outputs_ref[worker].lock().unwrap_or_else(|e| e.into_inner()) = local_out;
@@ -1665,7 +1594,7 @@ pub fn prepare_suspended_pid(
         });
         CloseHandle(hproc);
 
-        if aborted.load(std::sync::atomic::Ordering::Relaxed) || should_abort() {
+        if aborted.load(Ordering::Relaxed) || should_abort() {
             return None;
         }
         let arenas: Vec<Option<ScratchArena>> = arenas
@@ -1673,53 +1602,88 @@ pub fn prepare_suspended_pid(
             .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
             .collect();
 
-        let mut by_ci: Vec<Option<PreparedChunk>> = vec![None; chunk_specs.len()];
+        let mut results: Vec<(usize, WorkResult)> = Vec::with_capacity(work_groups.len());
         for mtx in worker_outputs {
-            for (ci, chunk) in mtx.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                by_ci[ci] = Some(chunk);
+            results.extend(mtx.into_inner().unwrap_or_else(|e| e.into_inner()));
+        }
+        results.sort_unstable_by_key(|(gi, _)| *gi);
+
+        let mut large_slices: Vec<(usize, usize, Vec<PreparedFrame>)> =
+            (0..candidate_runs.len()).map(|_| (0, 0, Vec::new())).collect();
+        let mut units: Vec<(Vec<usize>, Vec<PreparedFrame>, usize)> = Vec::new();
+        for (_, res) in results {
+            match res {
+                WorkResult::LargeSlice { run_idx, frame } => {
+                    let entry = &mut large_slices[run_idx];
+                    entry.0 += 1;
+                    if let Some(f) = frame {
+                        entry.1 = entry.1.saturating_add(f.stored_len);
+                        entry.2.push(f);
+                    }
+                }
+                WorkResult::SmallBatch {
+                    accepted_runs,
+                    frame,
+                } => {
+                    let stored = frame.as_ref().map_or(0, |f| f.stored_len);
+                    units.push((accepted_runs, frame.into_iter().collect(), stored));
+                }
             }
         }
+        for (ri, &expected) in large_expected_slices.iter().enumerate() {
+            if expected == 0 || run_failed[ri].load(Ordering::Relaxed) {
+                continue;
+            }
+            let (got_slices, run_stored, frames) = std::mem::take(&mut large_slices[ri]);
+            if got_slices == expected && is_run_worth_decommitting(candidate_runs[ri].1, run_stored)
+            {
+                units.push((vec![ri], frames, run_stored));
+            }
+        }
+        units.sort_unstable_by_key(|(run_idxs, _, _)| {
+            run_idxs.first().map_or(0, |&ri| candidate_runs[ri].0)
+        });
 
         let mut used_blob = 0usize;
         let mut used_total = HEADER_SZ;
-        let mut selected: Vec<(usize, usize, Vec<PreparedChunk>)> = Vec::new();
-        for (ri, &(r_va, r_len)) in candidate_runs.iter().enumerate() {
-            if run_failed[ri].load(std::sync::atomic::Ordering::Relaxed) {
-                continue;
-            }
-            let (c0, c1) = run_chunk_ranges[ri];
-            let mut r_chunks = Vec::with_capacity(c1 - c0);
-            let mut run_stored = 0usize;
-            let mut complete = true;
-            for slot in &by_ci[c0..c1] {
-                let Some(ch) = *slot else {
-                    complete = false;
-                    break;
-                };
-                run_stored = run_stored.saturating_add(ch.stored_len);
-                r_chunks.push(ch);
-            }
-            if !complete || r_chunks.is_empty() || !is_run_worth_decommitting(r_len, run_stored) {
-                continue;
-            }
-            let delta = RUN_SZ
-                .saturating_add(r_chunks.len().saturating_mul(CHUNK_SZ))
-                .saturating_add(run_stored);
+        let mut selected_runs: Vec<(usize, usize)> = Vec::new();
+        let mut selected_frames: Vec<PreparedFrame> = Vec::new();
+        let mut run_remap: Vec<u32> = vec![u32::MAX; candidate_runs.len()];
+        for (run_idxs, mut frames, blob_bytes) in units {
+            let span_cnt: usize = frames.iter().map(|f| f.spans.len()).sum();
+            let delta = run_idxs
+                .len()
+                .saturating_mul(RUN_SZ)
+                .saturating_add(frames.len().saturating_mul(FRAME_SZ))
+                .saturating_add(span_cnt.saturating_mul(SPAN_SZ))
+                .saturating_add(blob_bytes);
             if used_total.saturating_add(delta) > budget_rem {
                 continue;
             }
-            used_blob = used_blob.saturating_add(run_stored);
+            for ri in run_idxs {
+                let compact = selected_runs.len() as u32;
+                run_remap[ri] = compact;
+                selected_runs.push(candidate_runs[ri]);
+            }
+            for f in &mut frames {
+                for sp in &mut f.spans {
+                    sp.orig_run_idx = run_remap[sp.orig_run_idx] as usize;
+                }
+            }
+            selected_frames.extend(frames);
+            used_blob = used_blob.saturating_add(blob_bytes);
             used_total = used_total.saturating_add(delta);
-            selected.push((r_va, r_len, r_chunks));
         }
-        if selected.is_empty() {
+        if selected_runs.is_empty() {
             return None;
         }
 
-        let run_count = selected.len();
-        let chunk_count: usize = selected.iter().map(|(_, _, c)| c.len()).sum();
-        let chunks_off = HEADER_SZ + run_count * RUN_SZ;
-        let blob_off = chunks_off + chunk_count * CHUNK_SZ;
+        let run_count = selected_runs.len();
+        let frame_count = selected_frames.len();
+        let span_count: usize = selected_frames.iter().map(|f| f.spans.len()).sum();
+        let frames_off = HEADER_SZ + run_count * RUN_SZ;
+        let spans_off = frames_off + frame_count * FRAME_SZ;
+        let blob_off = spans_off + span_count * SPAN_SZ;
         let total_len = blob_off + used_blob;
         let image = SharedImage::create(total_len)?;
 
@@ -1733,58 +1697,63 @@ pub fn prepare_suspended_pid(
                 nonce,
                 total_len: total_len as u64,
                 run_count: run_count as u32,
-                chunk_count: chunk_count as u32,
+                frame_count: frame_count as u32,
+                span_count: span_count as u32,
+                _pad: 0,
                 blob_offset: blob_off as u64,
                 blob_len: used_blob as u64,
             },
         );
-        let mut chunk_idx = 0usize;
-        let mut blob_cursor = 0usize;
-        for (run_idx, (r_va, r_len, c_chunks)) in selected.iter().enumerate() {
+        for (run_idx, &(r_va, r_len)) in selected_runs.iter().enumerate() {
             image.write_at(
                 HEADER_SZ + run_idx * RUN_SZ,
                 RunRec {
-                    va: *r_va as u64,
-                    len: *r_len as u64,
+                    va: r_va as u64,
+                    len: r_len as u64,
                     decommitted: 0,
                     _pad: 0,
                 },
             );
-            for ch in c_chunks {
-                let data: &[u8] = if ch.stored_len == 0 {
-                    &[]
-                } else {
-                    match arenas[ch.worker].as_ref() {
-                        Some(arena) => arena.slice(ch.arena_off, ch.stored_len),
-                        None => return None,
-                    }
-                };
+        }
+        let mut span_cursor = 0usize;
+        let mut blob_cursor = 0usize;
+        for (frame_idx, f) in selected_frames.iter().enumerate() {
+            let data: &[u8] = match arenas[f.worker].as_ref() {
+                Some(arena) => arena.slice(f.arena_off, f.stored_len),
+                None => return None,
+            };
+            image.write_at(
+                frames_off + frame_idx * FRAME_SZ,
+                FrameRec {
+                    blob_off: blob_cursor as u64,
+                    raw_len: f.raw_len as u32,
+                    stored_len: data.len() as u32,
+                    encoding: f.encoding.to_u32(),
+                    first_span: span_cursor as u32,
+                    span_count: f.spans.len() as u32,
+                    _pad: 0,
+                },
+            );
+            for sp in &f.spans {
                 image.write_at(
-                    chunks_off + chunk_idx * CHUNK_SZ,
-                    ChunkRec {
-                        va: ch.va as u64,
-                        blob_off: blob_cursor as u64,
-                        page_mask: ch.page_mask,
-                        raw_len: ch.raw_len as u32,
-                        stored_len: data.len() as u32,
-                        encoding: ch.encoding.to_u32(),
-                        run_index: run_idx as u32,
+                    spans_off + span_cursor * SPAN_SZ,
+                    SpanRec {
+                        va: sp.va as u64,
+                        page_mask: sp.page_mask,
+                        raw_len: sp.raw_len as u32,
+                        run_index: sp.orig_run_idx as u32,
                     },
                 );
-                if !data.is_empty() {
-                    image.write_bytes_at(blob_off + blob_cursor, data);
-                }
-                blob_cursor += data.len();
-                chunk_idx += 1;
+                span_cursor += 1;
             }
+            image.write_bytes_at(blob_off + blob_cursor, data);
+            blob_cursor += data.len();
         }
-        let run_ranges: Vec<(usize, usize)> =
-            selected.iter().map(|(va, len, _)| (*va, *len)).collect();
         Some(PreparedCryoImage {
             pid,
             image,
             nonce,
-            run_ranges,
+            run_ranges: selected_runs,
         })
     }
 }
@@ -1807,11 +1776,11 @@ pub fn restore_taken_image(pid: u32, img: CryoProcessImage) -> bool {
     }
 }
 
-/// Compresses a single raw memory chunk using the v2 cryo pipeline (per-page zero-page stripping,
-/// fast incompressible skip, and adaptive AVX2 byte-plane shuffle + zstd).
+/// Compresses a single raw memory chunk using the v3 cryo pipeline (per-page zero-page stripping,
+/// fast incompressible skip, and adaptive 128 KiB-tiled byte-plane shuffle + zstd).
 pub fn compress_chunk(raw: &[u8]) -> (ChunkEncoding, u64, Vec<u8>) {
-    let mut comp = ChunkCompressor::new();
-    let (enc, mask, slice) = comp.compress(raw);
+    let mut comp = FrameCompressor::new(CryoEffort::Fast);
+    let (enc, mask, slice) = comp.compress_chunk(raw);
     (enc, mask, slice.to_vec())
 }
 
@@ -1838,7 +1807,7 @@ pub fn decompress_chunk(
     let mut dctx = zstd::zstd_safe::DCtx::create();
     let mut xpress_ws = Vec::new();
     let mut dec = Vec::new();
-    let mut unxf = Vec::new();
+    let mut tile_tmp = Vec::new();
     let Some(payload) = decompress_payload(
         encoding,
         stored,
@@ -1846,7 +1815,7 @@ pub fn decompress_chunk(
         &mut dctx,
         &mut xpress_ws,
         &mut dec,
-        &mut unxf,
+        &mut tile_tmp,
     ) else {
         return false;
     };
@@ -2308,41 +2277,30 @@ pub fn no_thread_has_queued_io(pid: u32) -> bool {
 /// established for every thread.
 unsafe fn threads_with_queued_io(pid: u32) -> Option<Vec<u32>> {
     let nt_qt = nt_query_thread_fn()?;
-    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+    let Some(tids) = crate::process::thread_ids_of(pid) else {
         return None;
-    }
-    let mut te: THREADENTRY32 = std::mem::zeroed();
-    te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    };
     let mut inspected = 0usize;
     let mut queued = Some(Vec::new());
-    if Thread32First(snap, &mut te) != 0 {
-        loop {
-            if te.th32OwnerProcessID == pid {
-                let ht = OpenThread(THREAD_QUERY_INFORMATION, 0, te.th32ThreadID);
-                let state = if ht.is_null() {
-                    None
-                } else {
-                    let state = thread_has_queued_io(nt_qt, ht);
-                    CloseHandle(ht);
-                    state
-                };
-                match (state, queued.as_mut()) {
-                    (Some(true), Some(list)) => list.push(te.th32ThreadID),
-                    (Some(false), _) => {}
-                    _ => {
-                        queued = None;
-                        break;
-                    }
-                }
-                inspected += 1;
-            }
-            if Thread32Next(snap, &mut te) == 0 {
+    for tid in tids {
+        let ht = OpenThread(THREAD_QUERY_INFORMATION, 0, tid);
+        let state = if ht.is_null() {
+            None
+        } else {
+            let state = thread_has_queued_io(nt_qt, ht);
+            CloseHandle(ht);
+            state
+        };
+        match (state, queued.as_mut()) {
+            (Some(true), Some(list)) => list.push(tid),
+            (Some(false), _) => {}
+            _ => {
+                queued = None;
                 break;
             }
         }
+        inspected += 1;
     }
-    CloseHandle(snap);
     queued.filter(|_| inspected > 0)
 }
 
@@ -2601,68 +2559,57 @@ unsafe fn collect_exclusions(hproc: HANDLE, pid: u32) -> (HashSet<usize>, Vec<(u
     let Some(nt_qt) = nt_query_thread_fn() else {
         return (excl_allocs, excl_ranges);
     };
-    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+    let Some(tids) = crate::process::thread_ids_of(pid) else {
         return (excl_allocs, excl_ranges);
-    }
-    let mut te: THREADENTRY32 = std::mem::zeroed();
-    te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-    if Thread32First(snap, &mut te) != 0 {
-        loop {
-            if te.th32OwnerProcessID == pid {
-                let ht = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, te.th32ThreadID);
-                if !ht.is_null() {
-                    let mut tbi: ThreadBasicInformation = std::mem::zeroed();
-                    let mut ret_len: u32 = 0;
-                    if nt_qt(
-                        ht,
-                        0,
-                        &mut tbi as *mut _ as *mut c_void,
-                        std::mem::size_of::<ThreadBasicInformation>() as u32,
-                        &mut ret_len,
-                    ) == 0
-                        && !tbi.teb_base_address.is_null()
-                    {
-                        if VirtualQueryEx(hproc, tbi.teb_base_address, &mut mbi, mbi_len) == mbi_len
+    };
+    for tid in tids {
+        let ht = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+        if !ht.is_null() {
+            let mut tbi: ThreadBasicInformation = std::mem::zeroed();
+            let mut ret_len: u32 = 0;
+            if nt_qt(
+                ht,
+                0,
+                &mut tbi as *mut _ as *mut c_void,
+                std::mem::size_of::<ThreadBasicInformation>() as u32,
+                &mut ret_len,
+            ) == 0
+                && !tbi.teb_base_address.is_null()
+            {
+                if VirtualQueryEx(hproc, tbi.teb_base_address, &mut mbi, mbi_len) == mbi_len
+                {
+                    excl_allocs.insert(mbi.AllocationBase as usize);
+                }
+                let mut tib = [0usize; 4];
+                let mut got = 0usize;
+                if ReadProcessMemory(
+                    hproc,
+                    tbi.teb_base_address,
+                    tib.as_mut_ptr() as *mut c_void,
+                    std::mem::size_of_val(&tib),
+                    &mut got,
+                ) != 0
+                    && got == std::mem::size_of_val(&tib)
+                {
+                    let stack_base = tib[1];
+                    let stack_limit = tib[2];
+                    for addr in [stack_limit, stack_base.saturating_sub(PAGE_SZ)] {
+                        if addr != 0
+                            && VirtualQueryEx(
+                                hproc,
+                                addr as *const c_void,
+                                &mut mbi,
+                                mbi_len,
+                            ) == mbi_len
                         {
                             excl_allocs.insert(mbi.AllocationBase as usize);
                         }
-                        let mut tib = [0usize; 4];
-                        let mut got = 0usize;
-                        if ReadProcessMemory(
-                            hproc,
-                            tbi.teb_base_address,
-                            tib.as_mut_ptr() as *mut c_void,
-                            std::mem::size_of_val(&tib),
-                            &mut got,
-                        ) != 0
-                            && got == std::mem::size_of_val(&tib)
-                        {
-                            let stack_base = tib[1];
-                            let stack_limit = tib[2];
-                            for addr in [stack_limit, stack_base.saturating_sub(PAGE_SZ)] {
-                                if addr != 0
-                                    && VirtualQueryEx(
-                                        hproc,
-                                        addr as *const c_void,
-                                        &mut mbi,
-                                        mbi_len,
-                                    ) == mbi_len
-                                {
-                                    excl_allocs.insert(mbi.AllocationBase as usize);
-                                }
-                            }
-                        }
                     }
-                    CloseHandle(ht);
                 }
             }
-            if Thread32Next(snap, &mut te) == 0 {
-                break;
-            }
+            CloseHandle(ht);
         }
     }
-    CloseHandle(snap);
     (excl_allocs, excl_ranges)
 }
 
@@ -2794,13 +2741,15 @@ impl CryoStore {
         &mut self,
         pid: u32,
         scope: CryoScope,
+        effort: CryoEffort,
         on_armed: &mut dyn FnMut(CryoLedgerInfo),
     ) -> u64 {
         if self.by_pid.contains_key(&pid) || self.total_stored_bytes >= MAX_STORE_BYTES_GLOBAL {
             return 0;
         }
         let budget_rem = self.remaining_budget();
-        let Some(prepared) = prepare_suspended_pid(pid, scope, budget_rem, &|| false) else {
+        let Some(prepared) = prepare_suspended_pid(pid, scope, effort, budget_rem, &|| false)
+        else {
             return 0;
         };
         self.commit_prepared(prepared, &|| false, on_armed)
@@ -2867,55 +2816,159 @@ pub fn recover_from_target(pid: u32, info: &CryoLedgerInfo) -> bool {
     }
 }
 
-/// Re-commits every run flagged `decommitted` in `image` and writes its original bytes back.
-/// Every offset and address is bounds-checked: on the recovery path `image` was read out of the
-/// target process, so it is not trusted to be well-formed.
-unsafe fn restore_image_bytes(hproc: HANDLE, image: &[u8]) -> bool {
-    let Some(hdr) = read_rec::<ImageHeader>(image, 0) else {
-        return false;
-    };
+struct ValidatedSpan {
+    va: usize,
+    raw_len: usize,
+    page_mask: u64,
+    nz_len: usize,
+    is_masked: bool,
+    run_index: usize,
+}
+
+struct ValidatedFrame {
+    blob_off: usize,
+    raw_len: usize,
+    stored_len: usize,
+    encoding: ChunkEncoding,
+    first_span: usize,
+    span_count: usize,
+}
+
+struct ParsedImage<'a> {
+    runs: Vec<RunRec>,
+    frames: Vec<ValidatedFrame>,
+    spans: Vec<ValidatedSpan>,
+    blob: &'a [u8],
+}
+
+fn parse_and_validate_image(image: &[u8]) -> Option<ParsedImage<'_>> {
+    let hdr = read_rec::<ImageHeader>(image, 0)?;
     let run_count = hdr.run_count as usize;
-    let chunk_count = hdr.chunk_count as usize;
-    let Some(runs_bytes) = run_count.checked_mul(RUN_SZ) else {
-        return false;
-    };
-    let Some(chunks_off) = HEADER_SZ.checked_add(runs_bytes) else {
-        return false;
-    };
-    let Some(chunks_bytes) = chunk_count.checked_mul(CHUNK_SZ) else {
-        return false;
-    };
-    let Some(chunks_end) = chunks_off.checked_add(chunks_bytes) else {
-        return false;
-    };
+    let frame_count = hdr.frame_count as usize;
+    let span_count = hdr.span_count as usize;
+    let runs_bytes = run_count.checked_mul(RUN_SZ)?;
+    let frames_off = HEADER_SZ.checked_add(runs_bytes)?;
+    let frames_bytes = frame_count.checked_mul(FRAME_SZ)?;
+    let spans_off = frames_off.checked_add(frames_bytes)?;
+    let spans_bytes = span_count.checked_mul(SPAN_SZ)?;
+    let spans_end = spans_off.checked_add(spans_bytes)?;
     let blob_off = hdr.blob_offset as usize;
-    let Some(blob_end) = blob_off.checked_add(hdr.blob_len as usize) else {
-        return false;
-    };
+    let blob_end = blob_off.checked_add(hdr.blob_len as usize)?;
     let total_len = hdr.total_len as usize;
     if hdr.magic != CRYO_IMAGE_MAGIC
         || hdr.version != CRYO_IMAGE_VERSION
         || total_len < HEADER_SZ
         || total_len > MAX_IMAGE_BYTES
         || total_len > image.len()
-        || chunks_end > blob_off
+        || spans_end > blob_off
         || blob_end > total_len
     {
-        return false;
+        return None;
     }
     let blob = &image[blob_off..blob_end];
 
-    let mut runs: Vec<RunRec> = Vec::with_capacity(run_count);
+    let mut runs = Vec::with_capacity(run_count);
     for i in 0..run_count {
-        let Some(run) = read_rec::<RunRec>(image, HEADER_SZ + i * RUN_SZ) else {
-            return false;
-        };
-        runs.push(run);
+        runs.push(read_rec::<RunRec>(image, HEADER_SZ + i * RUN_SZ)?);
     }
 
-    // Re-commit every exact virtual range first (AllZero chunks and zero-masked pages are already zero).
+    let mut spans = Vec::with_capacity(span_count);
+    for i in 0..span_count {
+        let sp = read_rec::<SpanRec>(image, spans_off + i * SPAN_SZ)?;
+        let run_index = sp.run_index as usize;
+        let run = runs.get(run_index)?;
+        let raw_len = sp.raw_len as usize;
+        let run_end = run.va.checked_add(run.len)?;
+        let span_end = sp.va.checked_add(sp.raw_len as u64)?;
+        if sp.va < run.va
+            || span_end > run_end
+            || raw_len == 0
+            || raw_len > CHUNK_BYTES
+            || raw_len % PAGE_SZ != 0
+        {
+            return None;
+        }
+        let (nz_len, is_masked) = resolve_page_mask(raw_len, sp.page_mask)?;
+        if nz_len == 0 {
+            return None;
+        }
+        spans.push(ValidatedSpan {
+            va: sp.va as usize,
+            raw_len,
+            page_mask: sp.page_mask,
+            nz_len,
+            is_masked,
+            run_index,
+        });
+    }
+
+    let mut frames = Vec::with_capacity(frame_count);
+    for i in 0..frame_count {
+        let f = read_rec::<FrameRec>(image, frames_off + i * FRAME_SZ)?;
+        let enc = ChunkEncoding::from_u32(f.encoding)?;
+        if enc == ChunkEncoding::AllZero {
+            return None;
+        }
+        let raw_len = f.raw_len as usize;
+        let stored_len = f.stored_len as usize;
+        let first_span = f.first_span as usize;
+        let sc = f.span_count as usize;
+        let span_end = first_span.checked_add(sc)?;
+        if raw_len == 0
+            || raw_len > MAX_FRAME_BYTES
+            || raw_len % PAGE_SZ != 0
+            || sc == 0
+            || span_end > span_count
+        {
+            return None;
+        }
+        let blob_end_f = f.blob_off.checked_add(f.stored_len as u64)?;
+        if blob_end_f > blob.len() as u64 {
+            return None;
+        }
+        let len_ok = if enc == ChunkEncoding::Raw {
+            stored_len == raw_len
+        } else {
+            stored_len > 0
+        };
+        if !len_ok {
+            return None;
+        }
+        let mut sum_nz = 0usize;
+        for sp in &spans[first_span..span_end] {
+            sum_nz = sum_nz.checked_add(sp.nz_len)?;
+        }
+        if sum_nz != raw_len {
+            return None;
+        }
+        frames.push(ValidatedFrame {
+            blob_off: f.blob_off as usize,
+            raw_len,
+            stored_len,
+            encoding: enc,
+            first_span,
+            span_count: sc,
+        });
+    }
+
+    Some(ParsedImage {
+        runs,
+        frames,
+        spans,
+        blob,
+    })
+}
+
+/// Re-commits every run flagged `decommitted` in `image` and writes its original bytes back.
+/// Every offset and address is bounds-checked: on the recovery path `image` was read out of the
+/// target process, so it is not trusted to be well-formed.
+unsafe fn restore_image_bytes(hproc: HANDLE, image: &[u8]) -> bool {
+    let Some(parsed) = parse_and_validate_image(image) else {
+        return false;
+    };
+
     let mut ok_all = true;
-    for run in runs.iter().filter(|r| r.decommitted != 0) {
+    for run in parsed.runs.iter().filter(|r| r.decommitted != 0) {
         let res = VirtualAllocEx(
             hproc,
             run.va as usize as *mut c_void,
@@ -2928,176 +2981,164 @@ unsafe fn restore_image_bytes(hproc: HANDLE, image: &[u8]) -> bool {
         }
     }
 
-    // Validate all chunks upfront before launching parallel restore workers.
-    let mut work: Vec<(ChunkRec, ChunkEncoding, usize, bool)> = Vec::new();
-    for i in 0..chunk_count {
-        let Some(c) = read_rec::<ChunkRec>(image, chunks_off + i * CHUNK_SZ) else {
-            return false;
-        };
-        let Some(run) = runs.get(c.run_index as usize) else {
-            return false;
-        };
-        if run.decommitted == 0 {
-            continue;
-        }
-        let Some(enc) = ChunkEncoding::from_u32(c.encoding) else {
-            ok_all = false;
-            continue;
-        };
-        let raw_len = c.raw_len as usize;
-        let run_end = match run.va.checked_add(run.len) {
-            Some(end) => end,
-            None => {
-                ok_all = false;
-                continue;
-            }
-        };
-        let in_run = c.va >= run.va
-            && c.va
-                .checked_add(c.raw_len as u64)
-                .is_some_and(|end| end <= run_end);
-        let page_aligned = raw_len > 0 && raw_len <= CHUNK_BYTES && raw_len % PAGE_SZ == 0;
-        if enc == ChunkEncoding::AllZero {
-            if !in_run || !page_aligned || c.page_mask != 0 || c.stored_len != 0 {
-                ok_all = false;
-            }
-            continue;
-        }
-        let Some((nz_len, is_masked)) = (if page_aligned {
-            resolve_page_mask(raw_len, c.page_mask)
-        } else {
-            None
-        }) else {
-            ok_all = false;
-            continue;
-        };
-        let in_blob = c
-            .blob_off
-            .checked_add(c.stored_len as u64)
-            .is_some_and(|end| end <= blob.len() as u64);
-        let len_ok = if enc == ChunkEncoding::Raw {
-            nz_len > 0 && c.stored_len as usize == nz_len
-        } else {
-            nz_len > 0 && c.stored_len > 0
-        };
-        if !in_run || !in_blob || !len_ok {
-            ok_all = false;
-            continue;
-        }
-        work.push((c, enc, nz_len, is_masked));
-    }
+    let work: Vec<usize> = parsed
+        .frames
+        .iter()
+        .enumerate()
+        .filter_map(|(fi, f)| {
+            let any_decommitted = parsed.spans[f.first_span..f.first_span + f.span_count]
+                .iter()
+                .any(|sp| parsed.runs[sp.run_index].decommitted != 0);
+            any_decommitted.then_some(fi)
+        })
+        .collect();
 
     if !work.is_empty() {
         let threads = restore_thread_count().min(work.len());
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let any_err = std::sync::atomic::AtomicBool::new(false);
+        let total_raw: usize = work.iter().map(|&fi| parsed.frames[fi].raw_len).sum();
+        let mut bounds = Vec::with_capacity(threads + 1);
+        bounds.push(0usize);
+        let mut acc = 0usize;
+        for (i, &fi) in work.iter().enumerate() {
+            acc += parsed.frames[fi].raw_len;
+            while bounds.len() < threads
+                && acc.saturating_mul(threads) >= total_raw.saturating_mul(bounds.len())
+            {
+                bounds.push(i + 1);
+            }
+        }
+        while bounds.len() <= threads {
+            bounds.push(work.len());
+        }
+
+        let cursors: Vec<AtomicUsize> = (0..threads)
+            .map(|w| AtomicUsize::new(bounds[w]))
+            .collect();
+        let any_err = AtomicBool::new(false);
         let h_raw = hproc as usize;
+        let frames_ref = &parsed.frames;
+        let spans_ref = &parsed.spans;
+        let runs_ref = &parsed.runs;
+        let blob_ref = parsed.blob;
 
         restore_pool().scope(|s| {
             let work_ref = &work;
-            let next_ref = &next_idx;
+            let bounds_ref = &bounds;
+            let cursors_ref = &cursors;
             let err_ref = &any_err;
-            for _ in 0..threads {
+            for w in 0..threads {
                 s.spawn(move |_| {
                     let h = h_raw as HANDLE;
                     let mut dctx = zstd::zstd_safe::DCtx::create();
                     let mut xpress_ws: Vec<u8> = Vec::new();
-                    let mut dec = vec![0u8; CHUNK_BYTES];
-                    let mut unxf = vec![0u8; CHUNK_BYTES];
+                    let mut dec = Vec::new();
+                    let mut tile_tmp = Vec::new();
                     let mut scatter = Vec::new();
-                    loop {
-                        let k = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if k >= work_ref.len() {
-                            break;
+                    let mut cur_stripe = w;
+                    let mut checked = 0usize;
+                    while checked < threads {
+                        let k = cursors_ref[cur_stripe].fetch_add(1, Ordering::Relaxed);
+                        if k >= bounds_ref[cur_stripe + 1] {
+                            cur_stripe = (cur_stripe + 1) % threads;
+                            checked += 1;
+                            continue;
                         }
-                        let (meta, enc, nz_len, is_masked) = work_ref[k];
-                        let raw_len = meta.raw_len as usize;
-                        let b0 = meta.blob_off as usize;
-                        let stored = &blob[b0..b0 + meta.stored_len as usize];
+                        let fi = work_ref[k];
+                        let f = &frames_ref[fi];
+                        let stored = &blob_ref[f.blob_off..f.blob_off + f.stored_len];
                         let Some(payload) = decompress_payload(
-                            enc,
+                            f.encoding,
                             stored,
-                            nz_len,
+                            f.raw_len,
                             &mut dctx,
                             &mut xpress_ws,
                             &mut dec,
-                            &mut unxf,
+                            &mut tile_tmp,
                         ) else {
-                            err_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            err_ref.store(true, Ordering::Relaxed);
                             continue;
                         };
-                        if !is_masked {
-                            let mut written = 0usize;
-                            if WriteProcessMemory(
-                                h,
-                                meta.va as usize as *mut c_void,
-                                payload.as_ptr() as *const c_void,
-                                raw_len,
-                                &mut written,
-                            ) == 0
-                                || written != raw_len
-                            {
-                                err_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            continue;
-                        }
-                        let mask = meta.page_mask;
-                        let run_spans = (mask & !(mask << 1)).count_ones();
-                        if run_spans <= MAX_DIRECT_WPM_RUNS {
-                            let mut src_off = 0usize;
-                            let mut m = mask;
-                            while m != 0 {
-                                let p = m.trailing_zeros() as usize;
-                                let rlen = (!(m >> p)).trailing_zeros() as usize;
-                                let bytes = rlen * PAGE_SZ;
-                                let mut written = 0usize;
-                                if WriteProcessMemory(
-                                    h,
-                                    (meta.va as usize + p * PAGE_SZ) as *mut c_void,
-                                    payload.as_ptr().add(src_off) as *const c_void,
-                                    bytes,
-                                    &mut written,
-                                ) == 0
-                                    || written != bytes
-                                {
-                                    err_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    break;
+
+                        let mut pending: Option<(usize, usize, usize)> = None;
+                        let flush_pending = |pending: &mut Option<(usize, usize, usize)>| {
+                            if let Some((p_va, p_off, p_len)) = pending.take() {
+                                if !write_remote_memory(h, p_va, &payload[p_off..p_off + p_len]) {
+                                    err_ref.store(true, Ordering::Relaxed);
                                 }
-                                src_off += bytes;
-                                let clear = if rlen == 64 {
-                                    u64::MAX
-                                } else {
-                                    ((1u64 << rlen) - 1) << p
-                                };
-                                m &= !clear;
                             }
-                        } else {
-                            if scatter.len() < raw_len {
-                                scatter.resize(raw_len, 0);
-                            }
-                            if !scatter_masked_pages(mask, payload, &mut scatter[..raw_len]) {
-                                err_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        };
+                        let push_seg =
+                            |pending: &mut Option<(usize, usize, usize)>,
+                             seg_va: usize,
+                             seg_off: usize,
+                             seg_len: usize| {
+                                if let Some((p_va, p_off, p_len)) = pending.as_mut() {
+                                    if *p_va + *p_len == seg_va && *p_off + *p_len == seg_off {
+                                        *p_len += seg_len;
+                                        return;
+                                    }
+                                }
+                                flush_pending(pending);
+                                *pending = Some((seg_va, seg_off, seg_len));
+                            };
+
+                        let mut cursor = 0usize;
+                        for sp in &spans_ref[f.first_span..f.first_span + f.span_count] {
+                            let sp_off = cursor;
+                            cursor += sp.nz_len;
+                            if runs_ref[sp.run_index].decommitted == 0 {
+                                flush_pending(&mut pending);
                                 continue;
                             }
-                            let mut written = 0usize;
-                            if WriteProcessMemory(
-                                h,
-                                meta.va as usize as *mut c_void,
-                                scatter.as_ptr() as *const c_void,
-                                raw_len,
-                                &mut written,
-                            ) == 0
-                                || written != raw_len
-                            {
-                                err_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            if !sp.is_masked {
+                                push_seg(&mut pending, sp.va, sp_off, sp.raw_len);
+                                continue;
+                            }
+                            let mask = sp.page_mask;
+                            let run_spans = (mask & !(mask << 1)).count_ones();
+                            if run_spans <= MAX_DIRECT_WPM_RUNS {
+                                let mut src_off = 0usize;
+                                let mut m = mask;
+                                while m != 0 {
+                                    let p = m.trailing_zeros() as usize;
+                                    let rlen = (!(m >> p)).trailing_zeros() as usize;
+                                    let bytes = rlen * PAGE_SZ;
+                                    push_seg(
+                                        &mut pending,
+                                        sp.va + p * PAGE_SZ,
+                                        sp_off + src_off,
+                                        bytes,
+                                    );
+                                    src_off += bytes;
+                                    let clear = if rlen == 64 {
+                                        u64::MAX
+                                    } else {
+                                        ((1u64 << rlen) - 1) << p
+                                    };
+                                    m &= !clear;
+                                }
+                            } else {
+                                flush_pending(&mut pending);
+                                if scatter.len() < sp.raw_len {
+                                    scatter.resize(sp.raw_len, 0);
+                                }
+                                if !scatter_masked_pages(
+                                    mask,
+                                    &payload[sp_off..sp_off + sp.nz_len],
+                                    &mut scatter[..sp.raw_len],
+                                ) || !write_remote_memory(h, sp.va, &scatter[..sp.raw_len])
+                                {
+                                    err_ref.store(true, Ordering::Relaxed);
+                                }
                             }
                         }
+                        flush_pending(&mut pending);
                     }
                 });
             }
         });
 
-        if any_err.load(std::sync::atomic::Ordering::Relaxed) {
+        if any_err.load(Ordering::Relaxed) {
             ok_all = false;
         }
     }
@@ -3131,28 +3172,36 @@ mod tests {
     }
 
     #[test]
-    fn shuffle_avx2_matches_scalar_and_inverts_across_edge_sizes() {
+    fn shuffle_tiled_inverts_cleanly_across_edge_and_multi_tile_sizes() {
         let mut sizes: Vec<usize> = (0..=260).collect();
-        sizes.extend([511, 512, 513, 4095, 4096, 4097, 65536, CHUNK_BYTES]);
+        sizes.extend([
+            511,
+            512,
+            513,
+            4095,
+            4096,
+            4097,
+            SHUFFLE_TILE_BYTES - 1,
+            SHUFFLE_TILE_BYTES,
+            SHUFFLE_TILE_BYTES + 1,
+            SHUFFLE_TILE_BYTES + 17,
+            CHUNK_BYTES,
+            MAX_FRAME_BYTES,
+        ]);
+        let mut tile_tmp = vec![0u8; SHUFFLE_TILE_BYTES];
         for n in sizes {
-            let src: Vec<u8> = (0..n).map(|i| ((i.wrapping_mul(73) ^ (i >> 3)) + 17) as u8).collect();
+            let src: Vec<u8> = (0..n)
+                .map(|i| ((i.wrapping_mul(73) ^ (i >> 3)) + 17) as u8)
+                .collect();
             let mut mid = vec![0xAAu8; n];
-            let mut back = vec![0x55u8; n];
-
-            shuffle2(&src, &mut mid);
-            assert_eq!(mid, shuffle_scalar_ref(&src, 2), "shuffle2 mismatch at n={n}");
-            unshuffle2(&mid, &mut back);
-            assert_eq!(back, src, "unshuffle2 roundtrip mismatch at n={n}");
-
-            shuffle4(&src, &mut mid);
-            assert_eq!(mid, shuffle_scalar_ref(&src, 4), "shuffle4 mismatch at n={n}");
-            unshuffle4(&mid, &mut back);
-            assert_eq!(back, src, "unshuffle4 roundtrip mismatch at n={n}");
-
-            shuffle8(&src, &mut mid);
-            assert_eq!(mid, shuffle_scalar_ref(&src, 8), "shuffle8 mismatch at n={n}");
-            unshuffle8(&mid, &mut back);
-            assert_eq!(back, src, "unshuffle8 roundtrip mismatch at n={n}");
+            for stride in [2usize, 4, 8] {
+                shuffle_tiled(&src, &mut mid, stride);
+                if n <= SHUFFLE_TILE_BYTES {
+                    assert_eq!(mid, shuffle_scalar_ref(&src, stride), "stride={stride} n={n}");
+                }
+                unshuffle_tiled_in_place(&mut mid, &mut tile_tmp, stride);
+                assert_eq!(mid, src, "roundtrip mismatch stride={stride} n={n}");
+            }
         }
     }
 
@@ -3185,7 +3234,9 @@ mod tests {
             u64::MAX,
         ] {
             let nz = mask.count_ones() as usize * PAGE_SZ;
-            let payload: Vec<u8> = (0..nz).map(|i| ((i / PAGE_SZ) as u8).wrapping_add((i & 0xFF) as u8) | 1).collect();
+            let payload: Vec<u8> = (0..nz)
+                .map(|i| ((i / PAGE_SZ) as u8).wrapping_add((i & 0xFF) as u8) | 1)
+                .collect();
             let mut dest = vec![0xFFu8; CHUNK_BYTES];
             assert!(scatter_masked_pages(mask, &payload, &mut dest));
             let mut off = 0usize;
@@ -3205,9 +3256,17 @@ mod tests {
         }
     }
 
-    fn build_raw_image(version: u32, magic: u64, runs: &[RunRec], chunks: &[ChunkRec], blob: &[u8]) -> Vec<u8> {
-        let chunks_off = HEADER_SZ + runs.len() * RUN_SZ;
-        let blob_off = chunks_off + chunks.len() * CHUNK_SZ;
+    fn build_raw_image(
+        version: u32,
+        magic: u64,
+        runs: &[RunRec],
+        frames: &[FrameRec],
+        spans: &[SpanRec],
+        blob: &[u8],
+    ) -> Vec<u8> {
+        let frames_off = HEADER_SZ + runs.len() * RUN_SZ;
+        let spans_off = frames_off + frames.len() * FRAME_SZ;
+        let blob_off = spans_off + spans.len() * SPAN_SZ;
         let total_len = blob_off + blob.len();
         let mut buf = vec![0u8; total_len];
         let hdr = ImageHeader {
@@ -3217,17 +3276,31 @@ mod tests {
             nonce: [1, 2],
             total_len: total_len as u64,
             run_count: runs.len() as u32,
-            chunk_count: chunks.len() as u32,
+            frame_count: frames.len() as u32,
+            span_count: spans.len() as u32,
+            _pad: 0,
             blob_offset: blob_off as u64,
             blob_len: blob.len() as u64,
         };
         unsafe {
             std::ptr::write_unaligned(buf.as_mut_ptr() as *mut ImageHeader, hdr);
             for (i, r) in runs.iter().enumerate() {
-                std::ptr::write_unaligned(buf.as_mut_ptr().add(HEADER_SZ + i * RUN_SZ) as *mut RunRec, *r);
+                std::ptr::write_unaligned(
+                    buf.as_mut_ptr().add(HEADER_SZ + i * RUN_SZ) as *mut RunRec,
+                    *r,
+                );
             }
-            for (i, c) in chunks.iter().enumerate() {
-                std::ptr::write_unaligned(buf.as_mut_ptr().add(chunks_off + i * CHUNK_SZ) as *mut ChunkRec, *c);
+            for (i, f) in frames.iter().enumerate() {
+                std::ptr::write_unaligned(
+                    buf.as_mut_ptr().add(frames_off + i * FRAME_SZ) as *mut FrameRec,
+                    *f,
+                );
+            }
+            for (i, s) in spans.iter().enumerate() {
+                std::ptr::write_unaligned(
+                    buf.as_mut_ptr().add(spans_off + i * SPAN_SZ) as *mut SpanRec,
+                    *s,
+                );
             }
         }
         buf[blob_off..].copy_from_slice(blob);
@@ -3235,70 +3308,132 @@ mod tests {
     }
 
     #[test]
-    fn restore_image_bytes_refuses_old_version_and_corrupt_headers() {
+    fn restore_image_bytes_refuses_old_versions_and_corrupt_structures() {
         let h_null: HANDLE = std::ptr::null_mut();
-        // Old version 1 image must be refused cleanly.
-        let v1 = build_raw_image(1, CRYO_IMAGE_MAGIC, &[], &[], &[]);
-        assert!(!unsafe { restore_image_bytes(h_null, &v1) });
+        for old_v in [1u32, 2, 99] {
+            let img = build_raw_image(old_v, CRYO_IMAGE_MAGIC, &[], &[], &[], &[]);
+            assert!(!unsafe { restore_image_bytes(h_null, &img) }, "version {old_v} must be refused");
+        }
 
-        // Unknown future version must be refused cleanly.
-        let v99 = build_raw_image(99, CRYO_IMAGE_MAGIC, &[], &[], &[]);
-        assert!(!unsafe { restore_image_bytes(h_null, &v99) });
-
-        // Bad magic refused.
-        let bad_magic = build_raw_image(CRYO_IMAGE_VERSION, 0xDEAD_BEEF, &[], &[], &[]);
+        let bad_magic = build_raw_image(CRYO_IMAGE_VERSION, 0xDEAD_BEEF, &[], &[], &[], &[]);
         assert!(!unsafe { restore_image_bytes(h_null, &bad_magic) });
 
-        // Truncated header refused.
-        assert!(!unsafe { restore_image_bytes(h_null, &v1[..HEADER_SZ - 1]) });
+        assert!(!unsafe { restore_image_bytes(h_null, &bad_magic[..HEADER_SZ - 1]) });
 
-        // Valid empty v2 image with 0 runs succeeds without touching hproc.
-        let empty_v2 = build_raw_image(CRYO_IMAGE_VERSION, CRYO_IMAGE_MAGIC, &[], &[], &[]);
-        assert!(unsafe { restore_image_bytes(h_null, &empty_v2) });
+        let empty_v3 = build_raw_image(CRYO_IMAGE_VERSION, CRYO_IMAGE_MAGIC, &[], &[], &[], &[]);
+        assert!(unsafe { restore_image_bytes(h_null, &empty_v3) });
 
-        // Decommitted run with corrupt chunk encoding / bad page_mask / corrupt zstd payload refused.
         let run = RunRec {
             va: 0x1000_0000,
             len: 2 * PAGE_SZ as u64,
             decommitted: 1,
             _pad: 0,
         };
-        let bad_enc_chunk = ChunkRec {
+        let valid_span = SpanRec {
             va: 0x1000_0000,
-            blob_off: 0,
             page_mask: 0b11,
             raw_len: (2 * PAGE_SZ) as u32,
-            stored_len: 4,
-            encoding: 999,
             run_index: 0,
         };
-        let bad_enc = build_raw_image(CRYO_IMAGE_VERSION, CRYO_IMAGE_MAGIC, &[run], &[bad_enc_chunk], &[1, 2, 3, 4]);
+
+        // Unknown encoding refused.
+        let bad_enc = build_raw_image(
+            CRYO_IMAGE_VERSION,
+            CRYO_IMAGE_MAGIC,
+            &[run],
+            &[FrameRec {
+                blob_off: 0,
+                raw_len: (2 * PAGE_SZ) as u32,
+                stored_len: 4,
+                encoding: 999,
+                first_span: 0,
+                span_count: 1,
+                _pad: 0,
+            }],
+            &[valid_span],
+            &[1, 2, 3, 4],
+        );
         assert!(!unsafe { restore_image_bytes(h_null, &bad_enc) });
 
-        // AllZero chunk with non-zero page_mask must be refused.
-        let bad_zero_chunk = ChunkRec {
-            va: 0x1000_0000,
-            blob_off: 0,
-            page_mask: 1,
-            raw_len: (2 * PAGE_SZ) as u32,
-            stored_len: 0,
-            encoding: ChunkEncoding::AllZero.to_u32(),
-            run_index: 0,
-        };
-        let bad_zero = build_raw_image(CRYO_IMAGE_VERSION, CRYO_IMAGE_MAGIC, &[run], &[bad_zero_chunk], &[]);
+        // AllZero encoding inside a FrameRec must be refused.
+        let bad_zero = build_raw_image(
+            CRYO_IMAGE_VERSION,
+            CRYO_IMAGE_MAGIC,
+            &[run],
+            &[FrameRec {
+                blob_off: 0,
+                raw_len: (2 * PAGE_SZ) as u32,
+                stored_len: 0,
+                encoding: ChunkEncoding::AllZero.to_u32(),
+                first_span: 0,
+                span_count: 1,
+                _pad: 0,
+            }],
+            &[valid_span],
+            &[],
+        );
         assert!(!unsafe { restore_image_bytes(h_null, &bad_zero) });
 
-        // Out-of-range page_mask bits (bit 2 set when chunk only has 2 pages) must be refused.
-        let bad_mask_chunk = ChunkRec {
-            va: 0x1000_0000,
-            blob_off: 0,
-            page_mask: 0b100,
-            raw_len: (2 * PAGE_SZ) as u32,
-            stored_len: 4,
-            encoding: ChunkEncoding::Zstd.to_u32(),
-            run_index: 0,
-        };
-        let bad_mask = build_raw_image(CRYO_IMAGE_VERSION, CRYO_IMAGE_MAGIC, &[run], &[bad_mask_chunk], &[1, 2, 3, 4]);
+        // Out-of-range page_mask bits (bit 2 set when span only has 2 pages) refused.
+        let bad_mask = build_raw_image(
+            CRYO_IMAGE_VERSION,
+            CRYO_IMAGE_MAGIC,
+            &[run],
+            &[FrameRec {
+                blob_off: 0,
+                raw_len: PAGE_SZ as u32,
+                stored_len: 4,
+                encoding: ChunkEncoding::Zstd.to_u32(),
+                first_span: 0,
+                span_count: 1,
+                _pad: 0,
+            }],
+            &[SpanRec {
+                va: 0x1000_0000,
+                page_mask: 0b100,
+                raw_len: (2 * PAGE_SZ) as u32,
+                run_index: 0,
+            }],
+            &[1, 2, 3, 4],
+        );
         assert!(!unsafe { restore_image_bytes(h_null, &bad_mask) });
+
+        // Mismatch between frame.raw_len and sum of span non-zero bytes refused.
+        let bad_sum = build_raw_image(
+            CRYO_IMAGE_VERSION,
+            CRYO_IMAGE_MAGIC,
+            &[run],
+            &[FrameRec {
+                blob_off: 0,
+                raw_len: PAGE_SZ as u32,
+                stored_len: 4,
+                encoding: ChunkEncoding::Zstd.to_u32(),
+                first_span: 0,
+                span_count: 1,
+                _pad: 0,
+            }],
+            &[valid_span],
+            &[1, 2, 3, 4],
+        );
+        assert!(!unsafe { restore_image_bytes(h_null, &bad_sum) });
+
+        // Frame referencing spans past span_count refused.
+        let bad_span_range = build_raw_image(
+            CRYO_IMAGE_VERSION,
+            CRYO_IMAGE_MAGIC,
+            &[run],
+            &[FrameRec {
+                blob_off: 0,
+                raw_len: (2 * PAGE_SZ) as u32,
+                stored_len: 4,
+                encoding: ChunkEncoding::Zstd.to_u32(),
+                first_span: 1,
+                span_count: 1,
+                _pad: 0,
+            }],
+            &[valid_span],
+            &[1, 2, 3, 4],
+        );
+        assert!(!unsafe { restore_image_bytes(h_null, &bad_span_range) });
     }
 }

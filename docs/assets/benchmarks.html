@@ -58,8 +58,8 @@
 
   <div class="tiles">
     <div class="card tile">
-      <div class="label">Background apps<span class="badge">−32%</span></div>
-      <div class="fig"><span class="a">11.3 GB</span><span class="arrow">→</span><span class="b">7.8 GB</span></div>
+      <div class="label">Background apps<span class="badge">−67%</span></div>
+      <div class="fig"><span class="a">9.3 GB</span><span class="arrow">→</span><span class="b">3.0 GB</span></div>
     </div>
     <div class="card tile">
       <div class="label">A paused app<span class="badge">−87%</span></div>
@@ -67,7 +67,7 @@
     </div>
     <div class="card tile">
       <div class="label">Time to wake it</div>
-      <div class="fig"><span class="b">0.03 s</span></div>
+      <div class="fig"><span class="b">0.02 s</span></div>
     </div>
   </div>
 
@@ -85,17 +85,17 @@
 <script>
   // Live readings from the running app (MB), and the mean of four timed runs on 128 MB (ms).
   const apps = [
-    { name: "All background apps", before: 11604, now: 7944 },
-    { name: "Discord", before: 2458, now: 981 },
-    { name: "Chrome", before: 2360, now: 1463 },
-    { name: "ShareX", before: 810, now: 198 },
-    { name: "Spotify", before: 1518, now: 1164 },
+    { name: "All background apps", before: 9511, now: 3097 },
+    { name: "Discord", before: 2637, now: 852 },
+    { name: "Spotify", before: 1274, now: 533 },
+    { name: "ShareX", before: 810, now: 187 },
+    { name: "Epic Games Launcher", before: 1126, now: 367 },
   ];
   const speed = [
-    { name: "Pausing an app", ms: 98.6 },
-    { name: "Waking it", ms: 34.4 },
-    { name: "Pausing while the PC is busy", ms: 208.6 },
-    { name: "Waking while the PC is busy", ms: 30.9 },
+    { name: "Pausing an app", ms: 49.3 },
+    { name: "Waking it", ms: 16.3 },
+    { name: "Pausing while the PC is busy", ms: 58.4 },
+    { name: "Waking while the PC is busy", ms: 16.4 },
   ];
   const mem = mb => mb >= 1000 ? (mb / 1024).toFixed(mb >= 10240 ? 1 : 2) + " GB" : Math.round(mb) + " MB";
   const W = 560; // width of a full "before" bar
@@ -107,7 +107,7 @@
       <div class="bar with"><i style="width:${(W * a.now / a.before).toFixed(1)}px"></i><b>${mem(a.now)}</b></div>
     </div>`;
   }).join("");
-  const fullScale = 220, SW = 500;
+  const fullScale = 65, SW = 500;
   document.getElementById("speed").innerHTML = speed.map(s => `<div class="row">
       <div class="rhead"><span>${s.name}</span></div>
       <div class="bar with"><i style="width:${(SW * s.ms / fullScale).toFixed(1)}px"></i><b>${(s.ms / 1000).toFixed(2)} s</b></div>

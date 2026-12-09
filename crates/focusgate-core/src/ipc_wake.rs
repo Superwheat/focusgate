@@ -7,9 +7,6 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, LocalFree, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetThreadDescription, OpenProcess, OpenThread, SetEvent,
@@ -338,77 +335,66 @@ pub fn capture_parked_iocp_handles(pid: u32) -> Option<WatchedIocpHandles> {
     let iocp_type = io_completion_type_index()?;
 
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        let Some(tids) = crate::process::thread_ids_of(pid) else {
             return None;
-        }
-        let mut te: THREADENTRY32 = std::mem::zeroed();
-        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        };
         let mut parked_handles: HashSet<usize> = HashSet::new();
         let mut inspected_any = false;
         let mut io_thread_busy = false;
 
-        if Thread32First(snap, &mut te) != 0 {
-            loop {
-                if te.th32OwnerProcessID == pid {
-                    inspected_any = true;
-                    let ht = OpenThread(
-                        THREAD_QUERY_INFORMATION
-                            | THREAD_QUERY_LIMITED_INFORMATION
-                            | THREAD_GET_CONTEXT,
-                        0,
-                        te.th32ThreadID,
-                    );
-                    if ht.is_null() {
-                        io_thread_busy = true;
-                        break;
-                    }
-                    let name = query_thread_name(ht);
-                    let mut lsc: ThreadLastSyscallInformation = std::mem::zeroed();
-                    let mut rl: u32 = 0;
-                    let st = (api.nt_query_thread)(
-                        ht,
-                        THREAD_LAST_SYSCALL,
-                        &mut lsc as *mut _ as *mut c_void,
-                        std::mem::size_of::<ThreadLastSyscallInformation>() as u32,
-                        &mut rl,
-                    );
-                    let rip = query_thread_rip(ht);
-                    CloseHandle(ht);
+        for tid in tids {
+            inspected_any = true;
+            let ht = OpenThread(
+                THREAD_QUERY_INFORMATION
+                    | THREAD_QUERY_LIMITED_INFORMATION
+                    | THREAD_GET_CONTEXT,
+                0,
+                tid,
+            );
+            if ht.is_null() {
+                io_thread_busy = true;
+                break;
+            }
+            let name = query_thread_name(ht);
+            let mut lsc: ThreadLastSyscallInformation = std::mem::zeroed();
+            let mut rl: u32 = 0;
+            let st = (api.nt_query_thread)(
+                ht,
+                THREAD_LAST_SYSCALL,
+                &mut lsc as *mut _ as *mut c_void,
+                std::mem::size_of::<ThreadLastSyscallInformation>() as u32,
+                &mut rl,
+            );
+            let rip = query_thread_rip(ht);
+            CloseHandle(ht);
 
-                    let Some(rip) = rip else {
-                        io_thread_busy = true;
-                        break;
-                    };
-                    if st != 0 {
-                        io_thread_busy = true;
-                        break;
-                    }
-                    let in_iocp_wait =
-                        is_in_syscall_stub(lsc.system_call_number, rip, &api.iocp_stubs);
-                    let in_any_wait = in_iocp_wait
-                        || is_in_syscall_stub(lsc.system_call_number, rip, &api.wait_stubs);
+            let Some(rip) = rip else {
+                io_thread_busy = true;
+                break;
+            };
+            if st != 0 {
+                io_thread_busy = true;
+                break;
+            }
+            let in_iocp_wait =
+                is_in_syscall_stub(lsc.system_call_number, rip, &api.iocp_stubs);
+            let in_any_wait = in_iocp_wait
+                || is_in_syscall_stub(lsc.system_call_number, rip, &api.wait_stubs);
 
-                    if !in_any_wait {
-                        io_thread_busy = true;
-                        break;
-                    }
-                    if name.as_deref().map(str::trim) == Some("Chrome_ChildIOThread")
-                        && !in_iocp_wait
-                    {
-                        io_thread_busy = true;
-                        break;
-                    }
-                    if in_iocp_wait && lsc.first_argument != 0 {
-                        parked_handles.insert(lsc.first_argument);
-                    }
-                }
-                if Thread32Next(snap, &mut te) == 0 {
-                    break;
-                }
+            if !in_any_wait {
+                io_thread_busy = true;
+                break;
+            }
+            if name.as_deref().map(str::trim) == Some("Chrome_ChildIOThread")
+                && !in_iocp_wait
+            {
+                io_thread_busy = true;
+                break;
+            }
+            if in_iocp_wait && lsc.first_argument != 0 {
+                parked_handles.insert(lsc.first_argument);
             }
         }
-        CloseHandle(snap);
 
         if !inspected_any || io_thread_busy || parked_handles.is_empty() {
             return None;

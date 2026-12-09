@@ -27,6 +27,9 @@ const CHILDID_SELF: i32 = 0;
 pub struct WindowSnapshot {
     pub foreground_pid: Option<u32>,
     pub foreground_hwnd: isize,
+    /// The foreground window covers its whole monitor, taskbar included (a game, a full-screen
+    /// video, a presentation). Never true for the desktop itself.
+    pub foreground_fullscreen: bool,
     /// PID of the top-level window currently directly underneath the mouse cursor.
     pub hovered_pid: Option<u32>,
     /// The cursor is on the taskbar's notification area or on its overflow flyout. The user
@@ -368,6 +371,7 @@ impl WindowTracker {
         unsafe {
             let fg_hwnd = GetForegroundWindow();
             snap.foreground_hwnd = fg_hwnd as isize;
+            snap.foreground_fullscreen = covers_its_monitor(fg_hwnd);
             if !fg_hwnd.is_null() {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(fg_hwnd, &mut pid);
@@ -444,6 +448,40 @@ impl WindowTracker {
 
         snap
     }
+}
+
+/// True when `hwnd` covers the whole monitor it is on. The desktop and the taskbar are the
+/// shell's own full-size windows and do not count.
+unsafe fn covers_its_monitor(hwnd: HWND) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+    };
+    if hwnd.is_null() || IsIconic(hwnd) != 0 {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if n > 0 {
+        let class = String::from_utf16_lossy(&buf[..n as usize]);
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return false;
+        }
+    }
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    if monitor.is_null() {
+        return false;
+    }
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let mut rect: RECT = std::mem::zeroed();
+    if GetMonitorInfoW(monitor, &mut info) == 0 || GetWindowRect(hwnd, &mut rect) == 0 {
+        return false;
+    }
+    let m = info.rcMonitor;
+    rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
 }
 
 impl Drop for WindowTracker {

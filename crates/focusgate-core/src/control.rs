@@ -1,4 +1,4 @@
-use crate::cryo::CryoScope;
+use crate::cryo::{CryoEffort, CryoScope};
 use crate::ipc_wake::{capture_parked_iocp_handles, IpcWakeMonitor};
 use crate::live_cryo::{LiveCryoConfig, LiveCryoManager, LiveCryoPidStats};
 use anyhow::{Context, Result};
@@ -18,9 +18,6 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectCpuRateControlInformation,
     JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject,
@@ -167,12 +164,17 @@ pub trait ProcessActuator {
     /// Returns real committed bytes decommitted from the target process. `scope` controls whether
     /// PartitionAlloc pools and verified Windows NT heap segments may also be compressed alongside
     /// V8/Blink GC cages.
-    fn cryo_compress(&mut self, pid: u32, scope: CryoScope) -> u64;
+    fn cryo_compress(&mut self, pid: u32, scope: CryoScope, effort: CryoEffort) -> u64;
     /// Deep-freezes `pid`, verifies all threads are parked and IPC completion ports are empty,
-    /// compresses its private memory with `scope`, evicts clean image pages, and registers its
-    /// completion ports with `IpcWakeMonitor` so any incoming IPC packet thaws it automatically.
-    /// Returns `Some(decommitted_bytes)` when frozen and watched, or `None` if rolled back.
-    fn freeze_with_ipc_wake(&mut self, _pid: u32, _scope: CryoScope) -> Option<u64> {
+    /// compresses its private memory with `scope` and `effort`, evicts clean image pages, and
+    /// registers its completion ports with `IpcWakeMonitor` so any incoming IPC packet thaws it
+    /// automatically. Returns `Some(decommitted_bytes)` when frozen and watched, or `None` if rolled back.
+    fn freeze_with_ipc_wake(
+        &mut self,
+        _pid: u32,
+        _scope: CryoScope,
+        _effort: CryoEffort,
+    ) -> Option<u64> {
         None
     }
     /// Drains `(pid, wake_unix_ms)` events for processes woken asynchronously by `IpcWakeMonitor`.
@@ -214,6 +216,12 @@ pub trait ProcessActuator {
     /// Bytes given back by empty-page release, and rounds run, since start.
     fn empty_release_totals(&self) -> (u64, u64) {
         (0, 0)
+    }
+    /// Puts the process's work on the graphics card behind everyone else's (`low`), or back to
+    /// normal. Returns whether the process is now in the requested state by our doing; a
+    /// process that already had a priority of its own choosing is left alone and reports false.
+    fn set_gpu_priority_low(&mut self, _pid: u32, _low: bool) -> bool {
+        false
     }
     fn set_gfx_gate(&mut self, pid: u32, mode: GfxGateMode, request_vram_trim: bool, now_ms: u64);
     fn try_attach_gfx_hook(&mut self, pid: u32, exe_name: &str, now_ms: u64) -> bool;
@@ -413,6 +421,9 @@ pub struct RecoveryEntry {
     /// Set while live-tab compression is attached to this process.
     #[serde(default)]
     pub live_cryo: bool,
+    /// Set while we hold the process's GPU scheduling priority below normal.
+    #[serde(default)]
+    pub gpu_low: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -720,6 +731,9 @@ pub fn recover_from_ledger_as(actor: LedgerActor) -> Result<usize> {
         if entry.throttled {
             let prio = (entry.original_priority != 0).then_some(entry.original_priority);
             let _ = apply_throttle_raw(entry.pid, false, prio);
+        }
+        if entry.gpu_low {
+            let _ = set_gpu_priority_low_raw(entry.pid, false);
         }
         restored += 1;
     }
@@ -1164,6 +1178,7 @@ impl FreezeCoordinator {
             && entry.cryo.is_none()
             && !entry.deep_frozen
             && !entry.live_cryo
+            && !entry.gpu_low
     }
 
     fn thaw_pid_now(&self, pid: u32, record_ipc_wake: bool) -> bool {
@@ -1489,6 +1504,30 @@ impl ProcessActuator for WindowsActuator {
         }
     }
 
+    fn set_gpu_priority_low(&mut self, pid: u32, low: bool) -> bool {
+        let ok = set_gpu_priority_low_raw(pid, low);
+        let mut inner = self.coordinator.lock_inner();
+        if low && ok {
+            let entry = inner.tracked_state.entry(pid).or_insert(RecoveryEntry {
+                pid,
+                ..Default::default()
+            });
+            entry.gpu_low = true;
+            write_ledger(&inner.tracked_state);
+        } else if !low {
+            if let Some(entry) = inner.tracked_state.get_mut(&pid) {
+                if entry.gpu_low {
+                    entry.gpu_low = false;
+                    if FreezeCoordinator::entry_is_clean(entry) {
+                        inner.tracked_state.remove(&pid);
+                    }
+                    write_ledger(&inner.tracked_state);
+                }
+            }
+        }
+        ok
+    }
+
     fn trim_working_set(&mut self, pid: u32) -> bool {
         trim_working_set_raw(pid)
     }
@@ -1656,7 +1695,7 @@ impl ProcessActuator for WindowsActuator {
         true
     }
 
-    fn cryo_compress(&mut self, pid: u32, scope: CryoScope) -> u64 {
+    fn cryo_compress(&mut self, pid: u32, scope: CryoScope, effort: CryoEffort) -> u64 {
         self.empty_releaser.block(pid);
         let _guard = self.coordinator.begin_pid_op(pid);
         let (suspended, deep_frozen, already_compressed, budget_rem) = {
@@ -1685,9 +1724,13 @@ impl ProcessActuator for WindowsActuator {
         } else {
             CryoScope::GcCagesOnly
         };
-        let Some(prepared) =
-            crate::cryo::prepare_suspended_pid(pid, effective_scope, budget_rem, &|| false)
-        else {
+        let Some(prepared) = crate::cryo::prepare_suspended_pid(
+            pid,
+            effective_scope,
+            effort,
+            budget_rem,
+            &|| false,
+        ) else {
             return 0;
         };
         let mut inner = self.coordinator.lock_inner();
@@ -1719,7 +1762,12 @@ impl ProcessActuator for WindowsActuator {
         bytes
     }
 
-    fn freeze_with_ipc_wake(&mut self, pid: u32, scope: CryoScope) -> Option<u64> {
+    fn freeze_with_ipc_wake(
+        &mut self,
+        pid: u32,
+        scope: CryoScope,
+        effort: CryoEffort,
+    ) -> Option<u64> {
         // One owner per page: live compression must fully restore and detach before freezing.
         if self.live_cryo.is_attached(pid) && !self.live_cryo_detach(pid) {
             return None;
@@ -1766,7 +1814,13 @@ impl ProcessActuator for WindowsActuator {
             .cryo_store
             .remaining_budget_with_external(self.coordinator.live_store_bytes());
         let prepared = if budget_rem > 0 {
-            crate::cryo::prepare_suspended_pid(pid, scope, budget_rem, &|| dups.any_signaled())
+            crate::cryo::prepare_suspended_pid(
+                pid,
+                scope,
+                effort,
+                budget_rem,
+                &|| dups.any_signaled(),
+            )
         } else {
             None
         };
@@ -2115,6 +2169,9 @@ impl ProcessActuator for WindowsActuator {
                 let prio = (entry.original_priority != 0).then_some(entry.original_priority);
                 let _ = apply_throttle_raw(entry.pid, false, prio);
             }
+            if entry.gpu_low {
+                let _ = set_gpu_priority_low_raw(entry.pid, false);
+            }
         }
         let mut inner = self.coordinator.lock_inner();
         for (_, raw) in inner.exit_handles.drain() {
@@ -2132,6 +2189,44 @@ impl Drop for WindowsActuator {
     fn drop(&mut self) {
         self.ipc_wake.shutdown();
         self.restore_all();
+    }
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn D3DKMTSetProcessSchedulingPriorityClass(process: HANDLE, class: i32) -> i32;
+    fn D3DKMTGetProcessSchedulingPriorityClass(process: HANDLE, class: *mut i32) -> i32;
+}
+
+/// `D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL`: what every process starts with.
+const GPU_PRIORITY_NORMAL: i32 = 2;
+/// `D3DKMT_SCHEDULINGPRIORITYCLASS_IDLE`: the class background apps are held at while a game
+/// has the focus. Measured with three equally hungry hidden loads on an RTX 4080 with
+/// hardware GPU scheduling on: two of them at idle left the third 57% of the card instead of
+/// a third. Below-normal on the two, or high on the third, changed nothing.
+const GPU_PRIORITY_BACKGROUND: i32 = 0;
+
+/// Moves a process between normal and background GPU scheduling priority. Only ever changes a
+/// process that is at normal (to lower it) or at the class we set (to put it back): an app
+/// that chose another class for itself, a capture tool at high for instance, keeps it.
+/// Needs nothing beyond `PROCESS_SET_INFORMATION`, the same right CPU priority needs.
+fn set_gpu_priority_low_raw(pid: u32, low: bool) -> bool {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut current = -1i32;
+        let (from, to) = if low {
+            (GPU_PRIORITY_NORMAL, GPU_PRIORITY_BACKGROUND)
+        } else {
+            (GPU_PRIORITY_BACKGROUND, GPU_PRIORITY_NORMAL)
+        };
+        let ok = D3DKMTGetProcessSchedulingPriorityClass(h, &mut current) == 0
+            && (current == to
+                || (current == from && D3DKMTSetProcessSchedulingPriorityClass(h, to) == 0));
+        CloseHandle(h);
+        ok
     }
 }
 
@@ -2782,47 +2877,36 @@ fn park_visual_threads_raw(pid: u32, mode: VisualParkMode) -> Vec<u32> {
         return parked;
     }
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        let Some(tids) = crate::process::thread_ids_of(pid) else {
             return parked;
-        }
-        let mut te: THREADENTRY32 = std::mem::zeroed();
-        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-        if Thread32First(snap, &mut te) != 0 {
-            loop {
-                if te.th32OwnerProcessID == pid {
-                    let ht = OpenThread(
-                        THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
-                        0,
-                        te.th32ThreadID,
-                    );
-                    if !ht.is_null() {
-                        let mut desc_ptr: *mut u16 = std::ptr::null_mut();
-                        let hr = GetThreadDescription(ht, &mut desc_ptr);
-                        if hr >= 0 && !desc_ptr.is_null() {
-                            let mut len = 0usize;
-                            while *desc_ptr.add(len) != 0 && len < 256 {
-                                len += 1;
-                            }
-                            let name = String::from_utf16_lossy(std::slice::from_raw_parts(
-                                desc_ptr, len,
-                            ));
-                            LocalFree(desc_ptr as *mut c_void);
-                            if is_parkable_visual_thread_name(&name, mode)
-                                && SuspendThread(ht) != u32::MAX
-                            {
-                                parked.push(te.th32ThreadID);
-                            }
-                        }
-                        CloseHandle(ht);
+        };
+        for tid in tids {
+            let ht = OpenThread(
+                THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
+                0,
+                tid,
+            );
+            if !ht.is_null() {
+                let mut desc_ptr: *mut u16 = std::ptr::null_mut();
+                let hr = GetThreadDescription(ht, &mut desc_ptr);
+                if hr >= 0 && !desc_ptr.is_null() {
+                    let mut len = 0usize;
+                    while *desc_ptr.add(len) != 0 && len < 256 {
+                        len += 1;
+                    }
+                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(
+                        desc_ptr, len,
+                    ));
+                    LocalFree(desc_ptr as *mut c_void);
+                    if is_parkable_visual_thread_name(&name, mode)
+                        && SuspendThread(ht) != u32::MAX
+                    {
+                        parked.push(tid);
                     }
                 }
-                if Thread32Next(snap, &mut te) == 0 {
-                    break;
-                }
+                CloseHandle(ht);
             }
         }
-        CloseHandle(snap);
     }
     parked
 }
@@ -2905,5 +2989,55 @@ pub fn is_app_window_responsive_raw(root_pid: u32) -> Option<bool> {
             &mut res,
         );
         Some(ok != 0)
+    }
+}
+
+#[cfg(test)]
+mod gpu_priority_tests {
+    use super::*;
+
+    unsafe fn gpu_class_of(pid: u32) -> Option<i32> {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut class = -1i32;
+        let ok = D3DKMTGetProcessSchedulingPriorityClass(h, &mut class) == 0;
+        CloseHandle(h);
+        ok.then_some(class)
+    }
+
+    unsafe fn force_gpu_class(pid: u32, class: i32) {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        assert!(!h.is_null());
+        assert_eq!(D3DKMTSetProcessSchedulingPriorityClass(h, class), 0);
+        CloseHandle(h);
+    }
+
+    /// Runs on this test process only: lowered, read back, restored, and a class somebody else
+    /// chose is never overwritten in either direction.
+    #[test]
+    fn gpu_priority_goes_down_and_back_and_a_foreign_class_is_left_alone() {
+        let me = std::process::id();
+        unsafe {
+            assert_eq!(gpu_class_of(me), Some(GPU_PRIORITY_NORMAL), "processes start at normal");
+
+            assert!(set_gpu_priority_low_raw(me, true));
+            assert_eq!(gpu_class_of(me), Some(GPU_PRIORITY_BACKGROUND));
+            assert!(set_gpu_priority_low_raw(me, true), "asking twice is fine");
+            assert!(set_gpu_priority_low_raw(me, false));
+            assert_eq!(gpu_class_of(me), Some(GPU_PRIORITY_NORMAL));
+            assert!(set_gpu_priority_low_raw(me, false), "restoring twice is fine");
+
+            // An app that put itself at high (a capture tool, say) is not ours to change.
+            const HIGH: i32 = 4;
+            force_gpu_class(me, HIGH);
+            assert!(!set_gpu_priority_low_raw(me, true));
+            assert_eq!(gpu_class_of(me), Some(HIGH));
+            assert!(!set_gpu_priority_low_raw(me, false));
+            assert_eq!(gpu_class_of(me), Some(HIGH));
+            force_gpu_class(me, GPU_PRIORITY_NORMAL);
+        }
+        assert!(!set_gpu_priority_low_raw(0x7FFF_FFF1, true), "a process that is gone");
     }
 }

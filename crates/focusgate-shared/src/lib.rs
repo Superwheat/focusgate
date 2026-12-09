@@ -351,6 +351,11 @@ pub struct PolicyConfig {
     pub release_empty_pages: bool,
     /// Enable graphics nullification hook (focusgate_gfx_hook.dll) for eligible apps.
     pub enable_gfx_hook: bool,
+    /// While a full-screen app or an anti-cheat game has the focus, every other app's work on
+    /// the graphics card waits behind it (GPU scheduling priority). Nothing stops drawing and
+    /// the game itself is never touched. On unless switched off.
+    #[serde(default = "default_true")]
+    pub game_gets_gpu_first: bool,
     /// Only attach graphics hook to apps explicitly marked `allow_gfx_hook = true`.
     pub gfx_hook_allowlist_only: bool,
     /// Enable specialized Chromium/Electron/CEF/Gecko `BrowserMain` memory-pressure hook so
@@ -425,6 +430,7 @@ impl Default for PolicyConfig {
             compress_live_tabs: false,
             release_empty_pages: true,
             enable_gfx_hook: true,
+            game_gets_gpu_first: true,
             gfx_hook_allowlist_only: true,
             enable_browser_mem_pressure: true,
             enable_dotnet_gc: false,

@@ -1,6 +1,7 @@
 use focusgate_core::cryo::{
     compress_chunk, compress_chunk_xpress, decompress_chunk, decompress_chunk_xpress,
-    recover_from_target, ChunkEncoding, CryoLedgerInfo, CryoScope, CryoStore, CRYO_IMAGE_VERSION,
+    recover_from_target, ChunkEncoding, CryoEffort, CryoLedgerInfo, CryoScope, CryoStore,
+    CRYO_IMAGE_VERSION,
 };
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Write};
@@ -109,7 +110,7 @@ fn make_random(len: usize, seed: u64) -> Vec<u8> {
 
 #[test]
 fn all_encodings_roundtrip_and_select_expected_codecs() {
-    assert_eq!(CRYO_IMAGE_VERSION, 2);
+    assert_eq!(CRYO_IMAGE_VERSION, 3);
 
     // 1. AllZero
     let zeros = vec![0u8; CHUNK_SZ];
@@ -443,7 +444,7 @@ fn run_mixed_target_role() {
 }
 
 #[repr(C)]
-struct FakeV1Header {
+struct FakeOldHeader {
     magic: u64,
     version: u32,
     target_pid: u32,
@@ -455,30 +456,182 @@ struct FakeV1Header {
     blob_len: u64,
 }
 
-fn run_v1_header_role() {
+fn run_old_header_role(version: u32) {
     unsafe {
-        let p = VirtualAlloc(std::ptr::null(), PAGE_SZ, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+        let p = VirtualAlloc(std::ptr::null(), PAGE_SZ, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            as *mut u8;
         assert!(!p.is_null());
-        let nonce = [0x1111_2222_3333_4445u64, 0x5555_6666_7777_8889u64];
-        let hdr = FakeV1Header {
+        let nonce = [0x1111_2222_3333_4445u64 ^ version as u64, 0x5555_6666_7777_8889u64];
+        let hdr = FakeOldHeader {
             magic: 0x4F59_5243_4554_4746,
-            version: 1,
+            version,
             target_pid: std::process::id(),
             nonce,
-            total_len: std::mem::size_of::<FakeV1Header>() as u64,
+            total_len: std::mem::size_of::<FakeOldHeader>() as u64,
             run_count: 0,
             chunk_count: 0,
-            blob_offset: std::mem::size_of::<FakeV1Header>() as u64,
+            blob_offset: std::mem::size_of::<FakeOldHeader>() as u64,
             blob_len: 0,
         };
-        std::ptr::write_unaligned(p as *mut FakeV1Header, hdr);
+        std::ptr::write_unaligned(p as *mut FakeOldHeader, hdr);
         println!("{MARK}READY {} {} {}", p as usize, nonce[0], nonce[1]);
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
             let Ok(line) = line else { break };
             if line.trim() == "CHECK" {
-                let got = std::ptr::read_unaligned(p as *const FakeV1Header);
+                let got = std::ptr::read_unaligned(p as *const FakeOldHeader);
                 println!("{MARK}ALIVE {}", got.version);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+const SMALL_RUN_COUNT: usize = 24;
+const SMALL_RUN_LEN: usize = 128 * 1024;
+const SMALL_RUN_STRIDE: usize = 256 * 1024;
+const SMALL_NOISE_IDXS: [usize; 2] = [5, 17];
+
+fn run_small_runs_role() {
+    unsafe {
+        let mut cage = std::ptr::null_mut::<u8>();
+        for slot in 0..4096usize {
+            let want = 0x0000_0140_0000_0000usize + slot * FOUR_GIB;
+            let p = VirtualAlloc(want as *const c_void, ONE_GIB, MEM_RESERVE, PAGE_NOACCESS);
+            if p as usize == want {
+                cage = p as *mut u8;
+                break;
+            }
+        }
+        assert!(!cage.is_null(), "reserve 4GiB-aligned cage");
+        for i in 0..SMALL_RUN_COUNT {
+            let off = i * SMALL_RUN_STRIDE;
+            let p = VirtualAlloc(
+                cage.add(off) as *const c_void,
+                SMALL_RUN_LEN,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            );
+            assert!(!p.is_null());
+            let dst = std::slice::from_raw_parts_mut(cage.add(off), SMALL_RUN_LEN);
+            if SMALL_NOISE_IDXS.contains(&i) {
+                dst.copy_from_slice(&make_random(SMALL_RUN_LEN, 0xBEEF_0001 ^ i as u64));
+            } else if i == 11 {
+                for page in dst.chunks_exact_mut(PAGE_SZ) {
+                    std::ptr::write_volatile(page.as_mut_ptr(), 0);
+                }
+            } else {
+                match i % 4 {
+                    0 => dst.copy_from_slice(&make_utf8_json(SMALL_RUN_LEN)),
+                    1 => dst.copy_from_slice(&make_utf16_text(SMALL_RUN_LEN)),
+                    2 => dst.copy_from_slice(&make_v8_ptr32(SMALL_RUN_LEN)),
+                    _ => {
+                        let src = make_ptr64_table(SMALL_RUN_LEN);
+                        for (p, page) in dst.chunks_exact_mut(PAGE_SZ).enumerate() {
+                            if p % 3 == 0 {
+                                page.copy_from_slice(&src[p * PAGE_SZ..(p + 1) * PAGE_SZ]);
+                            } else {
+                                std::ptr::write_volatile(page.as_mut_ptr(), 0);
+                            }
+                        }
+                    }
+                }
+                dst[..8].copy_from_slice(&(0xCAFE_0000_0000_0000u64 | i as u64).to_le_bytes());
+            }
+        }
+        let sum_all = || -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for i in 0..SMALL_RUN_COUNT {
+                let s = std::slice::from_raw_parts(cage.add(i * SMALL_RUN_STRIDE), SMALL_RUN_LEN);
+                for b in fnv(s).to_le_bytes() {
+                    h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+            h
+        };
+        println!("{MARK}READY {} {}", cage as usize, sum_all());
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim() == "VERIFY" {
+                println!("{MARK}SUM {}", sum_all());
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn make_effort_corpus(len: usize) -> Vec<u8> {
+    // Semi-structured corpus with moderate local entropy + long-range reuse across
+    // hundreds of KiB so Tight (zstd L6) beats Fast (zstd L2).
+    let mut out = Vec::with_capacity(len);
+    let mut rng = 0xD1B5_4A32_D192_ED03u64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let words = [
+        "function", "prototype", "document", "element", "window", "render", "channel",
+        "message", "payload", "session", "account", "browser", "storage", "handler",
+        "context", "Promise", "request", "headers", "network", "metrics", "profile",
+        "layout", "viewport", "canvas", "texture", "buffer", "shader", "worker",
+        "script", "module", "import", "export", "return", "object", "string", "number",
+    ];
+    let mut phrases: Vec<String> = Vec::with_capacity(512);
+    for p in 0..512 {
+        let a = words[(next() as usize) % words.len()];
+        let b = words[(next() as usize) % words.len()];
+        let c = words[(next() as usize) % words.len()];
+        let tag = next() & 0xFFFF;
+        phrases.push(format!("{a}.{b}[{p}]({c}_{tag:04x})"));
+    }
+    while out.len() < len {
+        let i0 = (next() as usize) % phrases.len();
+        let i1 = (next() as usize) % phrases.len();
+        let v = next() & 0x0FFF_FFFF;
+        let line = format!(
+            "{{\"k\":\"{}\",\"r\":\"{}\",\"v\":{},\"f\":{}}}\n",
+            phrases[i0],
+            phrases[i1],
+            v,
+            v & 0xFF
+        );
+        out.extend_from_slice(line.as_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+const EFFORT_LEN: usize = 6 * MIB;
+
+fn run_effort_role() {
+    unsafe {
+        let mut cage = std::ptr::null_mut::<u8>();
+        for slot in 0..4096usize {
+            let want = 0x0000_0160_0000_0000usize + slot * FOUR_GIB;
+            let p = VirtualAlloc(want as *const c_void, ONE_GIB, MEM_RESERVE, PAGE_NOACCESS);
+            if p as usize == want {
+                cage = p as *mut u8;
+                break;
+            }
+        }
+        assert!(!cage.is_null(), "reserve 4GiB-aligned cage");
+        let p = VirtualAlloc(cage as *const c_void, EFFORT_LEN, MEM_COMMIT, PAGE_READWRITE);
+        assert!(!p.is_null());
+        let data = make_effort_corpus(EFFORT_LEN);
+        std::slice::from_raw_parts_mut(cage, EFFORT_LEN).copy_from_slice(&data);
+        let orig = fnv(&data);
+        println!("{MARK}READY {} {}", cage as usize, orig);
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim() == "VERIFY" {
+                let got = fnv(std::slice::from_raw_parts(cage, EFFORT_LEN));
+                println!("{MARK}SUM {got}");
             } else {
                 break;
             }
@@ -490,7 +643,10 @@ fn run_v1_header_role() {
 fn child_comp_role_entry() {
     match std::env::var(ROLE_ENV).as_deref() {
         Ok("mixed") => run_mixed_target_role(),
-        Ok("v1hdr") => run_v1_header_role(),
+        Ok("v1hdr") => run_old_header_role(1),
+        Ok("v2hdr") => run_old_header_role(2),
+        Ok("small_runs") => run_small_runs_role(),
+        Ok("effort") => run_effort_role(),
         _ => {}
     }
 }
@@ -583,9 +739,10 @@ fn end_to_end_v2_all_archetypes_live_and_external_recovery_bit_exact() {
         nt_suspend_resume(pid, true);
         let mut store = CryoStore::default();
         let mut armed: Option<CryoLedgerInfo> = None;
-        let decommitted = store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, &mut |info| {
-            armed = Some(info);
-        });
+        let decommitted =
+            store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, CryoEffort::Fast, &mut |info| {
+                armed = Some(info);
+            });
         // Every compressible region (8 MiB total) should be decommitted; 1 MiB random stays committed.
         assert_eq!(decommitted, 8 * MIB as u64, "decommitted={decommitted}");
         let (dec_b, stored_b) = store.stats(pid).unwrap();
@@ -623,25 +780,126 @@ fn end_to_end_v2_all_archetypes_live_and_external_recovery_bit_exact() {
 }
 
 #[test]
-fn recover_from_target_refuses_old_v1_header_cleanly() {
-    let mut child = ChildProc::spawn("v1hdr");
-    let words = child.read_marked();
-    assert_eq!(words[0], "READY");
-    let view_base: u64 = words[1].parse().unwrap();
-    let n0: u64 = words[2].parse().unwrap();
-    let n1: u64 = words[3].parse().unwrap();
-    let pid = child.child.id();
+fn recover_from_target_refuses_old_v1_and_v2_headers_cleanly() {
+    for (role, expected_ver) in [("v1hdr", "1"), ("v2hdr", "2")] {
+        let mut child = ChildProc::spawn(role);
+        let words = child.read_marked();
+        assert_eq!(words[0], "READY");
+        let view_base: u64 = words[1].parse().unwrap();
+        let n0: u64 = words[2].parse().unwrap();
+        let n1: u64 = words[3].parse().unwrap();
+        let pid = child.child.id();
 
-    let info = CryoLedgerInfo {
-        view_base,
-        nonce: [n0, n1],
-    };
-    // read_remote_header rejects version 1 cleanly without reading or unmapping the foreign page.
-    assert!(recover_from_target(pid, &info));
+        let info = CryoLedgerInfo {
+            view_base,
+            nonce: [n0, n1],
+        };
+        // read_remote_header rejects old format versions cleanly without unmapping the foreign page.
+        assert!(recover_from_target(pid, &info));
 
-    writeln!(child.stdin, "CHECK").unwrap();
-    child.stdin.flush().unwrap();
-    let reply = child.read_marked();
-    assert_eq!(reply[0], "ALIVE");
-    assert_eq!(reply[1], "1");
+        writeln!(child.stdin, "CHECK").unwrap();
+        child.stdin.flush().unwrap();
+        let reply = child.read_marked();
+        assert_eq!(reply[0], "ALIVE");
+        assert_eq!(reply[1], expected_ver);
+    }
+}
+
+#[test]
+fn end_to_end_v3_small_runs_superframe_and_incompressible_isolation() {
+    for external_recover in [false, true] {
+        let mut child = ChildProc::spawn("small_runs");
+        let words = child.read_marked();
+        assert_eq!(words[0], "READY");
+        let cage: usize = words[1].parse().unwrap();
+        let orig_sum: u64 = words[2].parse().unwrap();
+        let pid = child.child.id();
+
+        nt_suspend_resume(pid, true);
+        let mut store = CryoStore::default();
+        let mut armed: Option<CryoLedgerInfo> = None;
+        let decommitted =
+            store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, CryoEffort::Fast, &mut |info| {
+                armed = Some(info);
+            });
+        let expected_decomm = ((SMALL_RUN_COUNT - SMALL_NOISE_IDXS.len()) * SMALL_RUN_LEN) as u64;
+        assert_eq!(decommitted, expected_decomm, "decommitted={decommitted}");
+        for i in 0..SMALL_RUN_COUNT {
+            let va = cage + i * SMALL_RUN_STRIDE;
+            if SMALL_NOISE_IDXS.contains(&i) {
+                assert!(is_committed(pid, va), "random small run {i} must stay committed");
+            } else {
+                assert!(!is_committed(pid, va), "compressible small run {i} must be decommitted");
+            }
+        }
+
+        if external_recover {
+            assert!(recover_from_target(pid, &armed.unwrap()));
+        } else {
+            assert!(store.restore_pid(pid));
+        }
+        for i in 0..SMALL_RUN_COUNT {
+            assert!(is_committed(pid, cage + i * SMALL_RUN_STRIDE));
+        }
+
+        nt_suspend_resume(pid, false);
+        writeln!(child.stdin, "VERIFY").unwrap();
+        child.stdin.flush().unwrap();
+        let reply = child.read_marked();
+        assert_eq!(reply[0], "SUM");
+        assert_eq!(reply[1].parse::<u64>().unwrap(), orig_sum);
+        if external_recover {
+            drop(store);
+        }
+    }
+}
+
+#[test]
+fn end_to_end_v3_fast_and_tight_efforts_restore_bit_exact_and_tight_is_smaller() {
+    let mut stored_by_effort = [0u64; 2];
+    for (idx, effort) in [CryoEffort::Fast, CryoEffort::Tight].into_iter().enumerate() {
+        for external_recover in [false, true] {
+            let mut child = ChildProc::spawn("effort");
+            let words = child.read_marked();
+            assert_eq!(words[0], "READY");
+            let cage: usize = words[1].parse().unwrap();
+            let orig_sum: u64 = words[2].parse().unwrap();
+            let pid = child.child.id();
+
+            nt_suspend_resume(pid, true);
+            let mut store = CryoStore::default();
+            let mut armed: Option<CryoLedgerInfo> = None;
+            let decommitted =
+                store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, effort, &mut |info| {
+                    armed = Some(info);
+                });
+            assert_eq!(decommitted, EFFORT_LEN as u64);
+            let (_, stored) = store.stats(pid).unwrap();
+            stored_by_effort[idx] = stored;
+            assert!(!is_committed(pid, cage));
+
+            if external_recover {
+                assert!(recover_from_target(pid, &armed.unwrap()));
+            } else {
+                assert!(store.restore_pid(pid));
+            }
+            assert!(is_committed(pid, cage));
+
+            nt_suspend_resume(pid, false);
+            writeln!(child.stdin, "VERIFY").unwrap();
+            child.stdin.flush().unwrap();
+            let reply = child.read_marked();
+            assert_eq!(reply[0], "SUM");
+            assert_eq!(reply[1].parse::<u64>().unwrap(), orig_sum);
+            if external_recover {
+                drop(store);
+            }
+        }
+    }
+    assert!(
+        stored_by_effort[1] < stored_by_effort[0],
+        "Tight ({}) should store less than Fast ({})",
+        stored_by_effort[1],
+        stored_by_effort[0]
+    );
 }

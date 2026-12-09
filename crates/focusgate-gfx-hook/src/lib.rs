@@ -1814,6 +1814,13 @@ unsafe extern "system" fn hooked_qpc_capture(lp_perf_count: *mut i64) -> i32 {
     }
 }
 
+// The app's own background timer setting is never changed. An app that keeps a connection alive
+// while hidden (Discord) turns Chromium's background throttling off on purpose: with it on, a
+// page hidden for five minutes gets its timers once a minute, the 41 s keep-alive goes out late
+// and the server ends the session, which shows as a loading screen on return. Builds up to 0.2.0
+// switched throttling on here; an app they touched is still running with it (`__fgWakeBound` is
+// their mark), so each of its windows is switched back off once. An app that wanted throttling
+// on has it again the next time it starts.
 const ELECTRON_STRIP_JS: &str = r#"
 (function(){try{
   var getElectron = function(){
@@ -1831,6 +1838,10 @@ const ELECTRON_STRIP_JS: &str = r#"
   if(!e.BrowserWindow) return;
   var stripDom = "(function(){try{if(window.__fgS)return;window.__fgS=true;document.querySelectorAll('img').forEach(function(x){if(x.src){x.dataset.fgSrc=x.src;x.removeAttribute('src');}if(x.srcset){x.dataset.fgSrcset=x.srcset;x.removeAttribute('srcset');}});document.querySelectorAll('[style*=\"background-image\"]').forEach(function(el){var b=el.style.backgroundImage;if(b&&b!=='none'){el.dataset.fgBg=b;el.style.backgroundImage='none';}});document.querySelectorAll('video').forEach(function(v){if(!v.paused&&v.muted){v.dataset.fgP='1';v.pause();}});try{if(performance&&performance.clearResourceTimings)performance.clearResourceTimings();}catch(_){}}catch(_){}})();";
   var restoreDom = "(function(){try{if(!window.__fgS)return;window.__fgS=false;document.querySelectorAll('img[data-fg-src],img[data-fg-srcset]').forEach(function(x){if(x.dataset.fgSrc){x.src=x.dataset.fgSrc;delete x.dataset.fgSrc;}if(x.dataset.fgSrcset){x.srcset=x.dataset.fgSrcset;delete x.dataset.fgSrcset;}});document.querySelectorAll('[data-fg-bg]').forEach(function(el){el.style.backgroundImage=el.dataset.fgBg;delete el.dataset.fgBg;});document.querySelectorAll('video[data-fg-p]').forEach(function(v){delete v.dataset.fgP;v.play().catch(function(){});});}catch(_){}})();";
+  if(globalThis.__fgWakeBound && !globalThis.__fgTimersOwn){
+    e.BrowserWindow.getAllWindows().forEach(function(w){ try{ w.webContents.setBackgroundThrottling(false); }catch(_){} });
+  }
+  globalThis.__fgTimersOwn = true;
   if(!globalThis.__fgFrozenWins) globalThis.__fgFrozenWins = Object.create(null);
   if(!globalThis.__fgWakeBound) globalThis.__fgWakeBound = Object.create(null);
   globalThis.__fgWakeWin = function(w){
@@ -1857,7 +1868,6 @@ const ELECTRON_STRIP_JS: &str = r#"
   e.BrowserWindow.getAllWindows().forEach(function(w){
     try{
       if(!w||w.isDestroyed()||w.isFocused()||!w.webContents||w.webContents.isDestroyed()) return;
-      try{ w.webContents.setBackgroundThrottling(true); }catch(_){}
       if(!globalThis.__fgWakeBound[w.id]){
         globalThis.__fgWakeBound[w.id] = true;
         w.once('focus', function(){ globalThis.__fgWakeWin(w); });

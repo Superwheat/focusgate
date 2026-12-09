@@ -18,15 +18,16 @@
 - **Pauses idle apps and browser tabs** a few seconds later. They wake the moment you hover or click.
 - **Frees memory for real.** Nothing is pushed to the pagefile. What a paused app still needs is kept compressed in RAM.
 - **GPU Saver** stops hidden apps from drawing and frees their video memory.
+- **Puts your game first.** While a full-screen game is in front, other apps wait behind it for the graphics card.
 - **Shows what it saved**: RAM, CPU and GPU, for everything in the background and for each app.
 
 ## Real numbers
 
 <p align="center">
-  <img src="docs/assets/benchmarks.png?v=3" alt="Memory saved per app, and how fast a paused app is stored and woken" width="100%" />
+  <img src="docs/assets/benchmarks.png?v=4" alt="Memory saved per app, and how fast a paused app is stored and woken" width="100%" />
 </p>
 
-FocusGate itself used about 100 MB of memory and about 1% of the processor.
+FocusGate itself used about 95 MB of memory and less than 1% of the processor.
 
 ## What it leaves alone
 

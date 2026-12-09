@@ -12,8 +12,8 @@ use focusgate_shared::{AppRule, ContainmentState, EnforceMode, GfxGateMode, Poli
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -161,11 +161,19 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
+/// Whether FocusGate's own window can be seen, and how to make it draw again when it can.
+#[derive(Clone, Default)]
+struct OwnWindow {
+    hidden: Arc<AtomicBool>,
+    repaint: Arc<OnceLock<eframe::egui::Context>>,
+}
+
 pub struct GovernorHandle {
     tx: Sender<WorkerCommand>,
     latest: Arc<Mutex<Arc<UiSnapshot>>>,
     /// When the window last drew a frame; CPU and GPU are only measured while it is watched.
     watched_ms: Arc<AtomicU64>,
+    own_window: OwnWindow,
     _api_server: Option<ApiServer>,
     thread: Option<JoinHandle<()>>,
 }
@@ -179,6 +187,7 @@ impl GovernorHandle {
             tx,
             latest: Arc::new(Mutex::new(Arc::new(snapshot))),
             watched_ms: Arc::default(),
+            own_window: OwnWindow::default(),
             _api_server: None,
             thread: None,
         }
@@ -187,6 +196,14 @@ impl GovernorHandle {
     /// Tells the governor the window is on screen and drawing.
     pub fn watched(&self) {
         self.watched_ms.store(now_unix_ms(), Ordering::Relaxed);
+    }
+
+    /// The window is minimized or fully covered by other windows, so drawing it shows nothing
+    /// and only takes graphics card time from whatever is in front (a game, usually). The
+    /// governor asks `ctx` for a frame the moment the window can be seen again.
+    pub fn window_hidden(&self, ctx: &eframe::egui::Context) -> bool {
+        self.own_window.repaint.get_or_init(|| ctx.clone());
+        self.own_window.hidden.load(Ordering::Relaxed)
     }
 
     pub fn start(initial_config: PolicyConfig, config_path: PathBuf) -> Self {
@@ -249,6 +266,8 @@ impl GovernorHandle {
         let latest_bg = latest.clone();
         let watched_ms = Arc::new(AtomicU64::new(0));
         let watched_bg = watched_ms.clone();
+        let own_window = OwnWindow::default();
+        let own_window_bg = own_window.clone();
 
         let thread = thread::Builder::new()
             .name("focusgate-governor".into())
@@ -262,6 +281,7 @@ impl GovernorHandle {
                     latest_bg,
                     api_snap,
                     watched_bg,
+                    own_window_bg,
                 );
             })
             .ok();
@@ -270,6 +290,7 @@ impl GovernorHandle {
             tx,
             latest,
             watched_ms,
+            own_window,
             _api_server: api_server,
             thread,
         }
@@ -432,6 +453,7 @@ fn run_worker_loop(
     latest: Arc<Mutex<Arc<UiSnapshot>>>,
     api_snap_store: Arc<Mutex<Arc<ApiSnapshot>>>,
     watched_ms: Arc<AtomicU64>,
+    own_window: OwnWindow,
 ) {
     let mut banner: Option<(String, u64)> = None;
     if let Ok(recovered) = recover_from_ledger() {
@@ -494,6 +516,12 @@ fn run_worker_loop(
             engine.urgent_wake_for_pids(&urgent_pids, now, &mut actuator);
         }
         let win_snap = windows.snapshot();
+        let hidden = !win_snap.visible_pids.contains(&std::process::id());
+        if own_window.hidden.swap(hidden, Ordering::Relaxed) && !hidden {
+            if let Some(ctx) = own_window.repaint.get() {
+                ctx.request_repaint();
+            }
+        }
         engine.urgent_wake_for_windows(&win_snap, now, &mut actuator);
         let managed = engine.managed_pids();
         let proc_snap = inspector.snapshot(&managed);

@@ -1022,7 +1022,9 @@ impl eframe::App for FocusGateApp {
         }
 
         resize_from_edges(ctx);
-        ctx.request_repaint_after(Duration::from_millis(250));
+        if !self.governor.window_hidden(ctx) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 }
 
@@ -1359,6 +1361,13 @@ fn general_card(
                 "Games and 3D apps: only if turned on per app",
             )
             .on_hover_text("Keeps GPU Saver out of anti-cheat games unless you opt one in.")
+            .changed();
+        *changed |= ui
+            .checkbox(
+                &mut cfg.game_gets_gpu_first,
+                "Give full-screen games the graphics card first",
+            )
+            .on_hover_text("Other apps keep drawing. They just wait their turn behind the game.")
             .changed();
         if !gfx_dll_available {
             text(

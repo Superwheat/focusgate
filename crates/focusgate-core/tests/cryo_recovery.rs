@@ -6,7 +6,7 @@
 use focusgate_core::control::{run_crash_watchdog, ProcessActuator, WindowsActuator};
 use focusgate_core::cryo::{
     no_thread_has_queued_io, queued_io_flag_is_trustworthy, queued_io_report, recover_from_target,
-    CryoLedgerInfo, CryoScope, CryoStore, QueuedIoOwner,
+    CryoEffort, CryoLedgerInfo, CryoScope, CryoStore, QueuedIoOwner,
 };
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Write};
@@ -478,7 +478,7 @@ fn run_governor_role(mode: &str) {
             CryoScope::GcCagesOnly
         };
         assert!(actuator.set_suspended(target, true));
-        let bytes = actuator.cryo_compress(target, scope);
+        let bytes = actuator.cryo_compress(target, scope, CryoEffort::Fast);
         println!("{MARK}CRYO {bytes}");
     }
     std::thread::sleep(std::time::Duration::from_secs(120));
@@ -765,7 +765,10 @@ fn live_restore_is_bit_exact() {
 
     let mut store = CryoStore::default();
     let mut armed: Option<CryoLedgerInfo> = None;
-    let bytes = store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, &mut |info| armed = Some(info));
+    let bytes =
+        store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, CryoEffort::Fast, &mut |info| {
+            armed = Some(info)
+        });
     assert!(bytes >= (TEXT_LEN + ZERO_LEN) as u64, "decommitted {bytes}");
     assert_eq!(armed, store.ledger_info(pid));
     assert!(!is_committed(pid, target.cage + TEXT_OFF));
@@ -786,7 +789,11 @@ fn external_recovery_restores_and_stale_store_never_overwrites_live_memory() {
 
     let mut store = CryoStore::default();
     let mut armed: Option<CryoLedgerInfo> = None;
-    assert!(store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, &mut |info| armed = Some(info)) > 0);
+    assert!(
+        store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, CryoEffort::Fast, &mut |info| {
+            armed = Some(info)
+        }) > 0
+    );
     let info = armed.unwrap();
 
     // Another process (watchdog / `thaw-all` / a new launch) recovers using only the image
@@ -956,13 +963,13 @@ fn allocator_pool_is_taken_only_when_allowed_and_restores_bit_exact() {
     nt_suspend_resume(pid, true);
 
     let mut store = CryoStore::default();
-    assert!(store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, &mut |_| {}) > 0);
+    assert!(store.compress_suspended_pid(pid, CryoScope::GcCagesOnly, CryoEffort::Fast, &mut |_| {}) > 0);
     assert!(!is_committed(pid, target.cage + TEXT_OFF), "the cage is always taken");
     assert!(is_committed(pid, target.pool + POOL_TEXT_OFF), "the pool is not, unless allowed");
     assert!(store.restore_pid(pid));
 
     assert!(no_thread_has_queued_io(pid));
-    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, &mut |_| {}) > 0);
+    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, CryoEffort::Fast, &mut |_| {}) > 0);
     assert!(!is_committed(pid, target.cage + TEXT_OFF));
     assert!(!is_committed(pid, target.pool + POOL_TEXT_OFF));
     assert!(store.restore_pid(pid));
@@ -980,7 +987,7 @@ fn completion_port_read_that_arrives_while_frozen_survives_pool_compression() {
     // A pending completion-port read is not queued to any thread ...
     assert!(no_thread_has_queued_io(pid));
     let mut store = CryoStore::default();
-    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, &mut |_| {}) > 0);
+    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, CryoEffort::Fast, &mut |_| {}) > 0);
     // ... so its buffer and OVERLAPPED are decommitted along with the rest of the pool,
     assert!(!is_committed(pid, target.pool + POOL_BUF_OFF));
     assert!(!is_committed(pid, target.pool + POOL_OV_OFF));
@@ -1004,7 +1011,7 @@ fn event_style_pending_read_keeps_the_pool_out_of_reach() {
     // frozen process, so the pool must stay where it is.
     assert!(!no_thread_has_queued_io(pid));
     let mut store = CryoStore::default();
-    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, &mut |_| {}) > 0);
+    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, CryoEffort::Fast, &mut |_| {}) > 0);
     assert!(!is_committed(pid, target.cage + TEXT_OFF), "the cage is still taken");
     assert!(is_committed(pid, target.pool + POOL_TEXT_OFF));
     assert!(is_committed(pid, target.pool + POOL_BUF_OFF));
@@ -1035,7 +1042,7 @@ fn a_foreign_close_of_the_pipe_handle_turns_port_reads_into_queued_ones() {
     // so the pool stays where it is and a message arriving while frozen is not lost.
     nt_suspend_resume(pid, true);
     let mut store = CryoStore::default();
-    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, &mut |_| {}) > 0);
+    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, CryoEffort::Fast, &mut |_| {}) > 0);
     assert!(!is_committed(pid, target.cage + TEXT_OFF), "the cage is still taken");
     assert!(is_committed(pid, target.pool + POOL_BUF_OFF));
     target.send_late_message();
@@ -1065,7 +1072,7 @@ fn a_thread_created_in_a_frozen_process_cannot_reach_its_compressed_pool() {
     // FocusGate's freeze: the pool is compressed away and a thread created now stays parked.
     let mut actuator = WindowsActuator::new(None);
     assert!(actuator.set_suspended(pid, true));
-    assert!(actuator.cryo_compress(pid, CryoScope::GcAndPools) > 0);
+    assert!(actuator.cryo_compress(pid, CryoScope::GcAndPools, CryoEffort::Fast) > 0);
     assert!(!is_committed(pid, target.pool + POOL_TEXT_OFF), "the pool is taken");
     let parked = target.start_thread_that_touches_the_pool();
     assert!(!finished(parked, 1500), "a new thread must not run while the pool is gone");
@@ -1100,7 +1107,7 @@ fn addon_thread_reading_into_its_own_memory_does_not_block_the_pool() {
     assert_eq!(report[0].1, QueuedIoOwner::PrivateAddon);
 
     let mut store = CryoStore::default();
-    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, &mut |_| {}) > 0);
+    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, CryoEffort::Fast, &mut |_| {}) > 0);
     assert!(!is_committed(pid, target.pool + POOL_TEXT_OFF), "the pool is taken");
     // The message arrives while the pool is gone; the kernel writes it into the addon's heap.
     target.send_late_message();
@@ -1124,7 +1131,7 @@ fn addon_thread_holding_a_pool_pointer_keeps_the_pool_out_of_reach() {
     assert_eq!(report[0].1, QueuedIoOwner::Unknown("stack refers to guarded memory"));
 
     let mut store = CryoStore::default();
-    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, &mut |_| {}) > 0);
+    assert!(store.compress_suspended_pid(pid, CryoScope::GcAndPools, CryoEffort::Fast, &mut |_| {}) > 0);
     assert!(!is_committed(pid, target.cage + TEXT_OFF), "the cage is still taken");
     assert!(is_committed(pid, target.pool + POOL_TEXT_OFF));
     assert!(is_committed(pid, target.pool + POOL_BUF_OFF));
@@ -1183,7 +1190,7 @@ fn external_pid_actuator_roundtrip() {
     let mut actuator = WindowsActuator::new(None);
     let t_freeze = std::time::Instant::now();
     let frozen = actuator.set_suspended(pid, true);
-    let bytes = actuator.cryo_compress(pid, scope);
+    let bytes = actuator.cryo_compress(pid, scope, CryoEffort::Fast);
     let _ = actuator.evict_clean_image_pages(pid);
     let freeze_ms = t_freeze.elapsed().as_millis();
     println!("{MARK}ACT frozen={frozen} decommitted={bytes} freeze_ms={freeze_ms}");
@@ -1258,7 +1265,7 @@ fn external_pid_pool_roundtrip() {
         Ok("cages") => CryoScope::GcCagesOnly,
         _ => CryoScope::GcAndPools,
     };
-    let bytes = store.compress_suspended_pid(pid, scope, &mut |_| {});
+    let bytes = store.compress_suspended_pid(pid, scope, CryoEffort::Fast, &mut |_| {});
     let compress_ms = started.elapsed().as_millis();
     let stored = store.stats(pid).map_or(0, |(_, stored)| stored);
     std::thread::sleep(std::time::Duration::from_millis(hold_ms));
@@ -1384,7 +1391,7 @@ fn nt_heap_compression_preserves_cmdline_and_restores_process_heap_bit_exact() {
 
     let mut actuator = WindowsActuator::new(None);
     assert!(actuator.set_suspended(pid, true));
-    let bytes = actuator.cryo_compress(pid, CryoScope::GcPoolsAndHeaps);
+    let bytes = actuator.cryo_compress(pid, CryoScope::GcPoolsAndHeaps, CryoEffort::Fast);
     assert!(bytes >= 4 * MIB as u64, "expected >= 4 MiB decommitted across both NT heaps, got {bytes}");
     assert!(!is_committed(pid, sample1), "ProcessHeap interior page must be compressed");
     assert!(!is_committed(pid, sample2), "private NT heap interior page must be compressed");
@@ -1544,7 +1551,7 @@ impl Drop for IpcPortTarget {
 fn wait_until_freeze_succeeds(actuator: &mut WindowsActuator, pid: u32) -> u64 {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        if let Some(bytes) = actuator.freeze_with_ipc_wake(pid, CryoScope::GcPoolsAndHeaps) {
+        if let Some(bytes) = actuator.freeze_with_ipc_wake(pid, CryoScope::GcPoolsAndHeaps, CryoEffort::Fast) {
             return bytes;
         }
         assert!(

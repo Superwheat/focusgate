@@ -19,9 +19,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
@@ -1172,25 +1169,7 @@ pub fn wait_parent_and_recover_live_cryo(parent_pid: u32) -> usize {
 }
 
 unsafe fn enumerate_process_tids(pid: u32) -> Vec<u32> {
-    let mut tids = Vec::new();
-    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-        return tids;
-    }
-    let mut te: THREADENTRY32 = std::mem::zeroed();
-    te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-    if Thread32First(snap, &mut te) != 0 {
-        loop {
-            if te.th32OwnerProcessID == pid {
-                tids.push(te.th32ThreadID);
-            }
-            if Thread32Next(snap, &mut te) == 0 {
-                break;
-            }
-        }
-    }
-    CloseHandle(snap);
-    tids
+    crate::process::thread_ids_of(pid).unwrap_or_default()
 }
 
 unsafe fn watchdog_recover_live_targets(

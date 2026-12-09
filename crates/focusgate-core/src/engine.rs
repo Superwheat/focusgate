@@ -1,6 +1,6 @@
 use crate::audio::AudioSnapshot;
 use crate::control::{HookTelemetry, ProcessActuator, VisualParkMode};
-use crate::cryo::CryoScope;
+use crate::cryo::{CryoEffort, CryoScope};
 use crate::process::{derive_structural_app_roots, ProcessInfo, ProcessSnapshot};
 use crate::window::WindowSnapshot;
 use focusgate_shared::{
@@ -128,6 +128,11 @@ struct TrackedProcess {
     browser_backgrounded: bool,
     throttled: bool,
     cpu_capped: bool,
+    /// We hold this process's GPU scheduling priority down while a game has the focus.
+    gpu_low: bool,
+    /// Lowering was refused or the app has a GPU priority of its own: not asked again until
+    /// the game loses the focus.
+    gpu_low_refused: bool,
     suspended: bool,
     ipc_wake_frozen: bool,
     cryo_compressed: bool,
@@ -154,6 +159,8 @@ struct TrackedProcess {
     freeze_backoff_until_ms: u64,
     /// When the pause that is running now (or was just ended) began; 0 when there is none.
     pause_began_ms: u64,
+    /// Duration of the previous completed pause (excluding keep-alive micro-pulses); 0 if none yet.
+    last_pause_ms: u64,
     /// How many pauses in a row ended early; drives how long the next pause is put off.
     short_pause_streak: u8,
     /// Non-zero while inside a precision low-RAM heartbeat micro-pulse (250–500ms).
@@ -205,8 +212,30 @@ const IPC_POST_THAW_GRACE_MS: u64 = 15_000;
 // CPU for nothing. Measured: with 8 s pause delays that came to about half a core. One early
 // wake is forgiven; from the second in a row the next pause is put off, longer each time. A
 // pause that lasted takes one step back.
+/// How long the answer to "are there anti-cheat files next to this exe" is reused.
+const ANTICHEAT_DISK_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
 const SHORT_PAUSE_MS: u64 = 20_000;
 const LASTING_PAUSE_MS: u64 = 60_000;
+
+/// Chooses single-pass cryo effort at pause time from already-known pause history: keep-alive
+/// pulsing processes, first pauses, and processes that woke recently stay on `Fast` (level 2),
+/// while proven lasting-pause processes (>= 60 s with no keep-alive wakes) use `Tight` (level 6).
+pub fn cryo_effort_for_pause(
+    has_keep_alive: bool,
+    last_pause_ms: u64,
+    short_pause_streak: u8,
+    ipc_short_freeze_streak: u8,
+) -> CryoEffort {
+    if !has_keep_alive
+        && last_pause_ms >= LASTING_PAUSE_MS
+        && short_pause_streak == 0
+        && ipc_short_freeze_streak == 0
+    {
+        CryoEffort::Tight
+    } else {
+        CryoEffort::Fast
+    }
+}
 
 fn repause_hold_ms(streak: u8) -> u64 {
     match streak {
@@ -342,6 +371,10 @@ pub struct ContainmentEngine {
     visible_roots_prev: HashSet<u32>,
     /// While `now < this`, every hidden app that is not a tabbed browser is treated as hovered.
     tray_wake_until_ms: u64,
+    /// Whether anti-cheat files sit next to an exe, remembered per path for
+    /// `ANTICHEAT_DISK_RECHECK`. Looking means listing up to four folders, and it used to be
+    /// done for every process on every cycle.
+    anticheat_on_disk: std::cell::RefCell<HashMap<String, (bool, std::time::Instant)>>,
     /// App roots asked to come forward by a second launch, with the time that request expires.
     second_launch_until_ms: HashMap<u32, u64>,
     /// Tabbed-browser roots as of the last step (for the fast wake path).
@@ -385,6 +418,7 @@ impl ContainmentEngine {
             io_work_until_ms: HashMap::new(),
             visible_roots_prev: HashSet::new(),
             tray_wake_until_ms: 0,
+            anticheat_on_disk: Default::default(),
             second_launch_until_ms: HashMap::new(),
             multitab_roots_prev: HashSet::new(),
             roots_prev: HashSet::new(),
@@ -610,6 +644,7 @@ impl ContainmentEngine {
                 let needs_wake = e.suspended
                     || e.throttled
                     || e.cpu_capped
+                    || e.gpu_low
                     || e.ws_capped
                     || e.gfx_mode != GfxGateMode::Passthrough
                     || e.mem_pressure_mode != MEM_PRESSURE_OFF
@@ -642,6 +677,10 @@ impl ContainmentEngine {
             if entry.cpu_capped {
                 let _ = actuator.set_cpu_cap(pid, false);
                 entry.cpu_capped = false;
+            }
+            if entry.gpu_low {
+                let _ = actuator.set_gpu_priority_low(pid, false);
+                entry.gpu_low = false;
             }
             if entry.suspended {
                 if actuator.set_suspended(pid, false) {
@@ -843,6 +882,11 @@ impl ContainmentEngine {
                 false,
                 actuator,
             );
+            if entry.gpu_low {
+                let _ = actuator.set_gpu_priority_low(pid, false);
+                entry.gpu_low = false;
+            }
+            entry.gpu_low_refused = false;
             entry.unfocused_since_ms = None;
             entry.ipc_idle_since_ms = None;
             entry.ipc_wake_frozen = false;
@@ -1144,6 +1188,18 @@ impl ContainmentEngine {
             .and_then(|pid| procs.by_pid.get(&pid))
             .map(|p| p.app_root_pid);
 
+        // The app every other app yields the graphics card to: whatever has the focus while it
+        // is full screen, or an anti-cheat game even in a window. The game itself is never
+        // touched; only the apps FocusGate already manages are moved behind it.
+        let gpu_first_root: Option<u32> = windows
+            .foreground_pid
+            .and_then(|pid| procs.by_pid.get(&pid))
+            .filter(|p| {
+                self.config.game_gets_gpu_first
+                    && (windows.foreground_fullscreen || p.anticheat.is_some())
+            })
+            .map(|p| p.app_root_pid);
+
         let mut visible_roots: HashSet<u32> = HashSet::new();
         for &vpid in &windows.visible_pids {
             if let Some(p) = procs.by_pid.get(&vpid) {
@@ -1396,6 +1452,9 @@ impl ContainmentEngine {
             if rule.as_ref().is_some_and(|r| r.exempt) {
                 actuator.unload_gfx_hook(pid);
                 if let Some(mut tracked) = self.tracked.remove(&pid) {
+                    if tracked.gpu_low {
+                        let _ = actuator.set_gpu_priority_low(pid, false);
+                    }
                     if tracked.live_cryo_attached {
                         actuator.live_cryo_detach(pid);
                         tracked.live_cryo_attached = false;
@@ -1550,6 +1609,8 @@ impl ContainmentEngine {
                         && is_multitab_browser,
                     throttled: false,
                     cpu_capped: false,
+                    gpu_low: false,
+                    gpu_low_refused: false,
                     suspended: false,
                     ipc_wake_frozen: false,
                     cryo_compressed: false,
@@ -1564,6 +1625,7 @@ impl ContainmentEngine {
                     frozen_since_ms: 0,
                     freeze_backoff_until_ms: 0,
                     pause_began_ms: 0,
+                    last_pause_ms: 0,
                     short_pause_streak: 0,
                     pulse_started_ms: 0,
                     next_pulse_due_ms: 0,
@@ -1702,6 +1764,7 @@ impl ContainmentEngine {
             if !entry.suspended && entry.pause_began_ms != 0 && entry.pulse_started_ms == 0 {
                 let lasted = now_ms.saturating_sub(entry.pause_began_ms);
                 entry.pause_began_ms = 0;
+                entry.last_pause_ms = lasted;
                 if lasted < SHORT_PAUSE_MS {
                     entry.short_pause_streak = entry.short_pause_streak.saturating_add(1).min(4);
                     let hold = repause_hold_ms(entry.short_pause_streak);
@@ -1829,6 +1892,30 @@ impl ContainmentEngine {
 
             // Apply enforcement actions (unless Observe mode).
             if self.mode != EnforceMode::Observe {
+                // GPU work of everything but the focused game waits behind the game. Nothing
+                // stops drawing: with the card free, a background app draws as fast as before.
+                let want_gpu_low = gpu_first_root.is_some_and(|g| g != info.app_root_pid)
+                    && !(self.config.unfreeze_on_hover && root_hovered)
+                    && matches!(
+                        effective_role,
+                        ProcessRole::GpuProcess | ProcessRole::NativeApp
+                    );
+                if want_gpu_low {
+                    if !entry.gpu_low && !entry.gpu_low_refused {
+                        if actuator.set_gpu_priority_low(pid, true) {
+                            entry.gpu_low = true;
+                        } else {
+                            entry.gpu_low_refused = true;
+                        }
+                    }
+                } else {
+                    if entry.gpu_low {
+                        let _ = actuator.set_gpu_priority_low(pid, false);
+                        entry.gpu_low = false;
+                    }
+                    entry.gpu_low_refused = false;
+                }
+
                 let visible_media_on_top = root_visible && (root_has_audio || pid_audio_active);
                 let app_considered_active = root_focused
                     || (self.config.unfreeze_on_hover && root_hovered)
@@ -2510,6 +2597,28 @@ impl ContainmentEngine {
         summary
     }
 
+    /// `detect_anticheat_on_disk`, asked at most once per `ANTICHEAT_DISK_RECHECK` for each exe
+    /// path. A process is also checked fresh when it starts (`ProcessInfo::anticheat`), so this
+    /// only decides how soon files that appear next to an already running exe are noticed.
+    fn anticheat_files_next_to(&self, exe_path: &str) -> bool {
+        if exe_path.is_empty() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let mut seen = self.anticheat_on_disk.borrow_mut();
+        if let Some(&(found, at)) = seen.get(exe_path) {
+            if now.duration_since(at) < ANTICHEAT_DISK_RECHECK {
+                return found;
+            }
+        }
+        if seen.len() >= 2048 {
+            seen.retain(|_, (_, at)| now.duration_since(*at) < ANTICHEAT_DISK_RECHECK);
+        }
+        let found = detect_anticheat_on_disk(exe_path).is_some();
+        seen.insert(exe_path.to_string(), (found, now));
+        found
+    }
+
     fn is_manageable(
         &self,
         info: &ProcessInfo,
@@ -2530,7 +2639,7 @@ impl ContainmentEngine {
         let parent_exe = by_pid.get(&info.parent_pid).map(|p| p.exe_name.as_str());
         if info.anticheat.is_some()
             || detect_anticheat_by_name(&info.exe_name, parent_exe).is_some()
-            || detect_anticheat_on_disk(&info.exe_path).is_some()
+            || self.anticheat_files_next_to(&info.exe_path)
         {
             return false;
         }
@@ -3055,7 +3164,13 @@ fn apply_state_transition<A: ProcessActuator>(
                 }
                 entry.state = ContainmentState::Trimmed;
             } else if !entry.suspended && use_ipc_wake_freeze {
-                if let Some(decommitted) = actuator.freeze_with_ipc_wake(pid, cryo_scope) {
+                let effort = cryo_effort_for_pause(
+                    heartbeat_pulse_ms.is_some(),
+                    entry.last_pause_ms,
+                    entry.short_pause_streak,
+                    entry.ipc_short_freeze_streak,
+                );
+                if let Some(decommitted) = actuator.freeze_with_ipc_wake(pid, cryo_scope, effort) {
                     entry.suspended = true;
                     entry.ipc_wake_frozen = true;
                     entry.frozen_since_ms = now_ms;
@@ -3121,7 +3236,13 @@ fn apply_state_transition<A: ProcessActuator>(
                         entry.next_pulse_due_ms = heartbeat_pulse_ms
                             .map_or(0, |interval| now_ms.saturating_add(interval));
                     }
-                    if actuator.cryo_compress(pid, cryo_scope) > 0 {
+                    let effort = cryo_effort_for_pause(
+                        heartbeat_pulse_ms.is_some(),
+                        entry.last_pause_ms,
+                        entry.short_pause_streak,
+                        entry.ipc_short_freeze_streak,
+                    );
+                    if actuator.cryo_compress(pid, cryo_scope, effort) > 0 {
                         entry.cryo_compressed = true;
                         entry.has_been_clean_evicted = true;
                         let _ = actuator.evict_clean_image_pages(pid);

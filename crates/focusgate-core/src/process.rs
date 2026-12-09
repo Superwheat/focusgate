@@ -4,16 +4,12 @@ use focusgate_shared::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    GetPriorityClass, GetProcessIoCounters, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, IDLE_PRIORITY_CLASS, IO_COUNTERS,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, ABOVE_NORMAL_PRIORITY_CLASS,
+    BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_QUERY_LIMITED_INFORMATION, REALTIME_PRIORITY_CLASS,
 };
 
 #[repr(C)]
@@ -399,6 +395,8 @@ struct CachedProcessMeta {
     session_id: Option<u32>,
     anticheat: Option<AntiCheatKind>,
     command_line: String,
+    /// False for a process we are not allowed to open (system services, protected processes).
+    openable: bool,
 }
 
 /// Caches immutable image paths, session IDs, and command lines per `(pid, creation_time)` so we
@@ -410,59 +408,59 @@ pub struct ProcessInspector {
     cached_browser_download: bool,
     last_tcp_scan: Option<std::time::Instant>,
     cached_tcp_pids: HashSet<u32>,
+    /// Reused buffer for the system process list (kept 8-byte aligned).
+    list_buf: Vec<u64>,
+    last_closed_retry: Option<std::time::Instant>,
 }
 
 impl ProcessInspector {
     pub fn snapshot(&mut self, managed_by_us: &HashSet<u32>) -> ProcessSnapshot {
-        let mut raw_entries: Vec<(u32, u32, String)> = Vec::with_capacity(256);
+        let Some(raw_entries) = list_system_processes(&mut self.list_buf) else {
+            return ProcessSnapshot::default();
+        };
 
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-                return ProcessSnapshot::default();
-            }
-
-            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-            if Process32FirstW(snap, &mut entry) != 0 {
-                loop {
-                    let len = entry
-                        .szExeFile
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(entry.szExeFile.len());
-                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                    raw_entries.push((entry.th32ProcessID, entry.th32ParentProcessID, exe_name));
-
-                    if Process32NextW(snap, &mut entry) == 0 {
-                        break;
-                    }
-                }
-            }
-            CloseHandle(snap);
+        // A process that could not be opened is asked again every few seconds, not every cycle.
+        let now = std::time::Instant::now();
+        let retry_closed = self
+            .last_closed_retry
+            .map_or(true, |t| now.duration_since(t) >= CLOSED_RETRY_EVERY);
+        if retry_closed {
+            self.last_closed_retry = Some(now);
         }
 
         let pid_to_exe: HashMap<u32, String> = raw_entries
             .iter()
-            .map(|(pid, _, exe)| (*pid, exe.to_ascii_lowercase()))
+            .map(|r| (r.pid, r.exe_name.to_ascii_lowercase()))
             .collect();
-        let pid_to_parent: HashMap<u32, u32> = raw_entries
-            .iter()
-            .map(|(pid, ppid, _)| (*pid, *ppid))
-            .collect();
+        let pid_to_parent: HashMap<u32, u32> =
+            raw_entries.iter().map(|r| (r.pid, r.parent_pid)).collect();
 
         let mut alive_keys: HashSet<(u32, u64)> = HashSet::with_capacity(raw_entries.len());
         let mut by_pid: HashMap<u32, ProcessInfo> = HashMap::with_capacity(raw_entries.len());
 
-        for (pid, ppid, exe_name) in raw_entries {
+        for raw in raw_entries {
+            let (pid, ppid) = (raw.pid, raw.parent_pid);
             if pid <= 4 {
                 continue;
             }
             let parent_exe = pid_to_exe.get(&ppid).map(String::as_str);
-            let (ws, pf, cpu_100ns, io_read, io_write, create_100ns, prio, meta) =
-                self.query_process_details(pid, &exe_name, parent_exe);
-            alive_keys.insert((pid, create_100ns));
+            alive_keys.insert((pid, raw.create_time_100ns));
+            let meta = self.process_meta(&raw, parent_exe, retry_closed);
+            // A process we may not open reports nothing but its name and session, as before.
+            let (ws, pf, cpu_100ns, io_read, io_write, create_100ns, prio) = if meta.openable {
+                (
+                    raw.working_set_bytes,
+                    raw.pagefile_bytes,
+                    raw.cpu_time_100ns,
+                    raw.io_read_bytes,
+                    raw.io_write_bytes,
+                    raw.create_time_100ns,
+                    priority_class_of(raw.base_priority),
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0, 0)
+            };
+            let exe_name = raw.exe_name;
 
             let lower_exe = exe_name.to_ascii_lowercase();
             let has_same_exe_parent = parent_exe.map(|pexe| pexe == lower_exe).unwrap_or(false);
@@ -553,75 +551,32 @@ impl ProcessInspector {
         self.cached_tcp_pids.clone()
     }
 
-    fn query_process_details(
+    /// The parts of a process that never change (path, command line, anti-cheat), read once per
+    /// process and kept until it exits.
+    fn process_meta(
         &mut self,
-        pid: u32,
-        exe_name: &str,
+        raw: &RawProcess,
         parent_exe: Option<&str>,
-    ) -> (u64, u64, u64, u64, u64, u64, u32, CachedProcessMeta) {
-        unsafe {
-            let session_id = query_process_session_id(pid);
-            let name_ac = detect_anticheat_by_name(exe_name, parent_exe);
-
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return (
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    CachedProcessMeta {
-                        exe_path: String::new(),
-                        session_id,
-                        anticheat: name_ac,
-                        command_line: String::new(),
-                    },
-                );
+        retry_closed: bool,
+    ) -> CachedProcessMeta {
+        let key = (raw.pid, raw.create_time_100ns);
+        if let Some(cached) = self.meta_cache.get(&key) {
+            if cached.openable || !retry_closed {
+                return cached.clone();
             }
-
-            let mut mem: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-            mem.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            let (ws, pf) = if K32GetProcessMemoryInfo(handle, &mut mem, mem.cb) != 0 {
-                (mem.WorkingSetSize as u64, mem.PagefileUsage as u64)
-            } else {
-                (0, 0)
-            };
-
-            let mut create_ft: FILETIME = std::mem::zeroed();
-            let mut exit_ft: FILETIME = std::mem::zeroed();
-            let mut kernel_ft: FILETIME = std::mem::zeroed();
-            let mut user_ft: FILETIME = std::mem::zeroed();
-            let (cpu_100ns, create_100ns) = if GetProcessTimes(
-                handle,
-                &mut create_ft,
-                &mut exit_ft,
-                &mut kernel_ft,
-                &mut user_ft,
-            ) != 0
-            {
-                (
-                    filetime_to_u64(kernel_ft) + filetime_to_u64(user_ft),
-                    filetime_to_u64(create_ft),
-                )
-            } else {
-                (0, 0)
-            };
-
-            let mut io_counters: IO_COUNTERS = std::mem::zeroed();
-            let (io_read, io_write) = if GetProcessIoCounters(handle, &mut io_counters) != 0 {
-                (io_counters.ReadTransferCount, io_counters.WriteTransferCount)
-            } else {
-                (0, 0)
-            };
-
-            let prio = GetPriorityClass(handle);
-
-            let key = (pid, create_100ns);
-            let meta = if let Some(cached) = self.meta_cache.get(&key) {
-                cached.clone()
+        }
+        let session_id = Some(raw.session_id);
+        let name_ac = detect_anticheat_by_name(&raw.exe_name, parent_exe);
+        let fresh = unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, raw.pid);
+            if handle.is_null() {
+                CachedProcessMeta {
+                    exe_path: String::new(),
+                    session_id,
+                    anticheat: name_ac,
+                    command_line: String::new(),
+                    openable: false,
+                }
             } else {
                 let exe_path = query_full_image_path(handle).unwrap_or_default();
                 let anticheat = name_ac.or_else(|| detect_anticheat_on_disk(&exe_path));
@@ -633,19 +588,236 @@ impl ProcessInspector {
                 } else {
                     String::new()
                 };
-                let fresh = CachedProcessMeta {
+                CloseHandle(handle);
+                CachedProcessMeta {
                     exe_path,
                     session_id,
                     anticheat,
                     command_line,
-                };
-                self.meta_cache.insert(key, fresh.clone());
-                fresh
-            };
+                    openable: true,
+                }
+            }
+        };
+        self.meta_cache.insert(key, fresh.clone());
+        fresh
+    }
+}
 
-            CloseHandle(handle);
-            (ws, pf, cpu_100ns, io_read, io_write, create_100ns, prio, meta)
+/// How often a process that refused to be opened is tried again.
+const CLOSED_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One process as the system's own process list reports it.
+struct RawProcess {
+    pid: u32,
+    parent_pid: u32,
+    exe_name: String,
+    session_id: u32,
+    base_priority: i32,
+    working_set_bytes: u64,
+    pagefile_bytes: u64,
+    cpu_time_100ns: u64,
+    io_read_bytes: u64,
+    io_write_bytes: u64,
+    create_time_100ns: u64,
+}
+
+/// `SYSTEM_PROCESS_INFORMATION` (64-bit), up to the thread array that follows each entry.
+#[repr(C)]
+struct SystemProcessInformation {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: UnicodeString,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    handle_count: u32,
+    session_id: u32,
+    unique_process_key: usize,
+    peak_virtual_size: usize,
+    virtual_size: usize,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_page_count: usize,
+    read_operation_count: i64,
+    write_operation_count: i64,
+    other_operation_count: i64,
+    read_transfer_count: i64,
+    write_transfer_count: i64,
+    other_transfer_count: i64,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(
+        class: u32,
+        buffer: *mut c_void,
+        length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+/// Fills `buf` with the system's process list (processes, each followed by its threads) and
+/// returns how many bytes were written. The buffer is reused between calls and grows as needed.
+fn query_system_process_list(buf: &mut Vec<u64>) -> Option<usize> {
+    const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+    if buf.is_empty() {
+        buf.resize((1 << 20) / 8, 0);
+    }
+    for _ in 0..4 {
+        let bytes = (buf.len() * 8) as u32;
+        let mut filled = 0u32;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION_CLASS,
+                buf.as_mut_ptr() as *mut c_void,
+                bytes,
+                &mut filled,
+            )
+        };
+        if status == 0 {
+            let filled = filled as usize;
+            return (filled >= std::mem::size_of::<SystemProcessInformation>()).then_some(filled);
         }
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return None;
+        }
+        // The list grew between calls: leave room for a few more processes than it asked for.
+        buf.resize((filled as usize).max(bytes as usize) / 8 + (256 << 10) / 8, 0);
+    }
+    None
+}
+
+/// Every process with its memory, CPU time, I/O and priority from one system call. Opening each
+/// process and asking it five questions cost about three times as much per cycle.
+fn list_system_processes(buf: &mut Vec<u64>) -> Option<Vec<RawProcess>> {
+    const ENTRY: usize = std::mem::size_of::<SystemProcessInformation>();
+    let filled = query_system_process_list(buf)?;
+
+    let base = buf.as_ptr() as *const u8;
+    let mut out = Vec::with_capacity(512);
+    let mut offset = 0usize;
+    while offset + ENTRY <= filled {
+        // The buffer is 8-byte aligned and every entry offset the system writes is too.
+        let e = unsafe { &*(base.add(offset) as *const SystemProcessInformation) };
+        let pid = e.unique_process_id as u32;
+        let exe_name = if pid == 0 {
+            "[System Process]".to_string()
+        } else if e.image_name.buffer.is_null() || e.image_name.length == 0 {
+            String::new()
+        } else {
+            let name = unsafe {
+                std::slice::from_raw_parts(e.image_name.buffer, (e.image_name.length / 2) as usize)
+            };
+            String::from_utf16_lossy(name)
+        };
+        out.push(RawProcess {
+            pid,
+            parent_pid: e.inherited_from_unique_process_id as u32,
+            exe_name,
+            session_id: e.session_id,
+            base_priority: e.base_priority,
+            working_set_bytes: e.working_set_size as u64,
+            pagefile_bytes: e.pagefile_usage as u64,
+            cpu_time_100ns: (e.kernel_time as u64).wrapping_add(e.user_time as u64),
+            io_read_bytes: e.read_transfer_count as u64,
+            io_write_bytes: e.write_transfer_count as u64,
+            create_time_100ns: e.create_time as u64,
+        });
+        if e.next_entry_offset == 0 {
+            break;
+        }
+        offset += e.next_entry_offset as usize;
+    }
+    Some(out)
+}
+
+/// `SYSTEM_THREAD_INFORMATION` (64-bit): one per thread, right after its process entry.
+#[repr(C)]
+struct SystemThreadInformation {
+    kernel_time: i64,
+    user_time: i64,
+    create_time: i64,
+    wait_time: u32,
+    start_address: usize,
+    unique_process: usize,
+    unique_thread: usize,
+    priority: i32,
+    base_priority: i32,
+    context_switches: u32,
+    thread_state: u32,
+    wait_reason: u32,
+}
+
+/// Thread ids of `pid` in the order the system lists them (empty when the process is gone),
+/// or `None` when the list cannot be read.
+///
+/// One system call. The Toolhelp thread snapshot this replaces is built from the same call,
+/// but then every `Thread32Next` step mapped and unmapped the whole snapshot to hand back one
+/// thread, for every thread on the machine: a third of the governor's CPU time.
+pub(crate) fn thread_ids_of(pid: u32) -> Option<Vec<u32>> {
+    const ENTRY: usize = std::mem::size_of::<SystemProcessInformation>();
+    const THREAD: usize = std::mem::size_of::<SystemThreadInformation>();
+    thread_local! {
+        static LIST_BUF: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    LIST_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let filled = query_system_process_list(&mut buf)?;
+        let base = buf.as_ptr() as *const u8;
+        let mut offset = 0usize;
+        while offset + ENTRY <= filled {
+            let e = unsafe { &*(base.add(offset) as *const SystemProcessInformation) };
+            if e.unique_process_id as u32 == pid {
+                let count = e.number_of_threads as usize;
+                let first = offset + ENTRY;
+                if first + count * THREAD > filled {
+                    return None;
+                }
+                let mut tids = Vec::with_capacity(count);
+                for i in 0..count {
+                    let t = unsafe {
+                        &*(base.add(first + i * THREAD) as *const SystemThreadInformation)
+                    };
+                    tids.push(t.unique_thread as u32);
+                }
+                return Some(tids);
+            }
+            if e.next_entry_offset == 0 {
+                break;
+            }
+            offset += e.next_entry_offset as usize;
+        }
+        Some(Vec::new())
+    })
+}
+
+/// The priority class a process's base priority stands for (what `GetPriorityClass` returns).
+fn priority_class_of(base_priority: i32) -> u32 {
+    match base_priority {
+        4 => IDLE_PRIORITY_CLASS,
+        6 => BELOW_NORMAL_PRIORITY_CLASS,
+        8 => NORMAL_PRIORITY_CLASS,
+        10 => ABOVE_NORMAL_PRIORITY_CLASS,
+        13 => HIGH_PRIORITY_CLASS,
+        24 => REALTIME_PRIORITY_CLASS,
+        _ => 0,
     }
 }
 
@@ -807,10 +979,6 @@ fn resolve_app_root(
     cur
 }
 
-fn filetime_to_u64(ft: FILETIME) -> u64 {
-    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
-}
-
 unsafe fn query_command_line(handle: HANDLE) -> Option<String> {
     let nt_query = get_nt_query_information_process()?;
     let mut needed: u32 = 0;
@@ -885,4 +1053,75 @@ fn has_recent_browser_download_file() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod thread_list_tests {
+    use super::thread_ids_of;
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+
+    /// Every thread on the machine by owner, the way the old code walked them.
+    fn toolhelp_threads() -> HashMap<u32, Vec<u32>> {
+        let mut by_pid: HashMap<u32, Vec<u32>> = HashMap::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            assert!(snap != INVALID_HANDLE_VALUE && !snap.is_null());
+            let mut te: THREADENTRY32 = std::mem::zeroed();
+            te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            if Thread32First(snap, &mut te) != 0 {
+                loop {
+                    by_pid.entry(te.th32OwnerProcessID).or_default().push(te.th32ThreadID);
+                    if Thread32Next(snap, &mut te) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        by_pid
+    }
+
+    #[test]
+    fn thread_ids_match_the_toolhelp_snapshot_in_the_same_order() {
+        let before = toolhelp_threads();
+        let ours: HashMap<u32, Vec<u32>> = before
+            .keys()
+            .filter(|pid| **pid != 0)
+            .map(|&pid| (pid, thread_ids_of(pid).expect("process list readable")))
+            .collect();
+        let after = toolhelp_threads();
+
+        let mut compared = 0;
+        for (pid, tids) in &ours {
+            // Only processes whose threads did not change while we looked can be compared.
+            if before.get(pid) != after.get(pid) {
+                continue;
+            }
+            assert_eq!(tids, &before[pid], "threads of pid {pid}");
+            compared += 1;
+        }
+        assert!(compared > 20, "only {compared} processes held still");
+    }
+
+    #[test]
+    fn own_threads_are_listed_and_a_missing_process_has_none() {
+        let me = std::process::id();
+        let parked: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(400))))
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let tids = thread_ids_of(me).unwrap();
+        assert!(tids.len() >= 5, "found {} threads", tids.len());
+        let current = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        assert!(tids.contains(&current));
+        for t in parked {
+            t.join().unwrap();
+        }
+        // Pids are multiples of four, so this one cannot exist.
+        assert_eq!(thread_ids_of(0x7FFF_FFF1), Some(Vec::new()));
+    }
 }

@@ -694,14 +694,14 @@ dependencies = [
 
 [[package]]
 name = "fgt-addon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "fgt-host"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "find-msvc-tools"
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "focusgate-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "focusgate-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "fgt-addon",
@@ -753,14 +753,14 @@ dependencies = [
 
 [[package]]
 name = "focusgate-dotnet-bootstrap"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "focusgate-gfx-hook"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "focusgate-shared",
  "windows",
@@ -769,14 +769,14 @@ dependencies = [
 
 [[package]]
 name = "focusgate-shared"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "focusgate-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "eframe",
